@@ -82,8 +82,16 @@ clients/*/build/
 .cache/
 .eslintcache
 
+# Make stamps
+*/.bootstrap-stamp
+*/.deps-stamp
+*/.install-stamp
+
 API_ENDPOINT_MATRIX.md
 division_rolewise.md
 division.md
 backend/tests/
 frontend/tests/
+
+# Graphify
+graphify-out/
