@@ -52,12 +52,12 @@ export default function PasswordSetup() {
           {error && <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
           <div>
             <label className="mb-1.5 block text-sm font-medium text-dark-300">New password</label>
-            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required className="input-field" />
+            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} maxLength={128} required className="input-field" />
             <PasswordCriteria password={newPassword} />
           </div>
           <div>
             <label className="mb-1.5 block text-sm font-medium text-dark-300">Confirm password</label>
-            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} required className="input-field" />
+            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} maxLength={128} required className="input-field" />
             <div className="password-criteria">
               <div className={`password-rule ${passwordsMatch ? 'valid' : 'invalid'}`}>
                 <span className="password-rule-dot" />

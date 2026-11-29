@@ -1,0 +1,73 @@
+{% extends "auth/base.html" %}
+
+{% block title %}{{ t.sign_in }} - {{ client_name }}{% endblock %}
+
+{% block extra_styles %}
+.error:not([data-visible]) { display: none; }
+{% endblock %}
+
+{% block body %}
+<div class="shell" role="main" id="main-content">
+    <section class="context" aria-label="{{ t.authorization_request }}">
+        <div class="eyebrow">{{ t.authorization_request }}</div>
+        <h1>{{ client_name }} {{ t.wants_access }} {{ product_name }}.</h1>
+        <p class="context-copy">{{ t.login_context_copy }}</p>
+        <div class="client-card">
+            <div class="client-top">
+                {% if client_logo_url %}
+                <img src="{{ client_logo_url }}" alt="{{ client_name }} logo" class="client-logo-image" />
+                {% else %}
+                <div class="client-logo-fallback" aria-hidden="true">{{ client_name[:2]|upper }}</div>
+                {% endif %}
+                <div>
+                    <div class="client-label">{{ t.requesting_application }}</div>
+                    <div class="client-name">{{ client_name }}</div>
+                    <div class="client-host">{{ redirect_host or t.unknown_host }}</div>
+                </div>
+            </div>
+            <div class="scope-panel">
+                <h2>{{ t.requesting_access }}</h2>
+                <ul class="scope-list" aria-label="{{ t.requested_permissions }}">
+                    {% for scope in scopes %}
+                    <li class="scope-item">
+                        <div class="scope-icon" aria-hidden="true"></div>
+                        <div>
+                            <strong>{{ scope.label }}</strong>
+                            <p>{{ scope.description }}</p>
+                        </div>
+                    </li>
+                    {% endfor %}
+                </ul>
+            </div>
+        </div>
+    </section>
+    <section class="signin" aria-label="{{ t.sign_in }}">
+        <div class="brand-row">
+            <div class="brand-lock">
+                <img src="{{ product_logo_url }}" alt="{{ product_name }} logo" />
+            </div>
+            <div class="brand-copy">
+                <strong>{{ product_name }}</strong>
+                <span>{{ product_tagline }}</span>
+            </div>
+        </div>
+        <h2>{{ t.sign_in_to_continue }}</h2>
+        <p class="subtitle">{{ t.authorizing_message|format_html(client_name=client_name) }}</p>
+        {% if error_message %}
+        <div class="error" role="alert" data-visible>{{ error_message }}</div>
+        {% else %}
+        <div class="error" role="alert" id="error" aria-live="assertive"></div>
+        {% endif %}
+        <form method="POST" action="/api/v1/authorize/submit" aria-label="{{ t.sign_in_form }}">
+            <input type="hidden" name="tx" value="{{ tx_id }}" />
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <label for="email">{{ t.email }}</label>
+            <input type="email" id="email" name="email" required placeholder="{{ t.email_placeholder }}" autocomplete="email" {% if not error_message %}autofocus{% endif %} />
+            <label for="password">{{ t.password }}</label>
+            <input type="password" id="password" name="password" maxlength="128" required placeholder="{{ t.password_placeholder }}" autocomplete="current-password" />
+            <button type="submit">{{ t.authorize_sign_in }}</button>
+        </form>
+        <p class="disclosure">{{ t.login_disclosure }}</p>
+    </section>
+</div>
+{% endblock %}

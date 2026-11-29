@@ -2,7 +2,8 @@
 
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, Text, Boolean, DateTime, ForeignKey, ARRAY, Index
+
+from sqlalchemy import ARRAY, Boolean, Column, DateTime, ForeignKey, Index, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -23,7 +24,12 @@ class Token(Base):
     revoked = Column(Boolean, nullable=False, default=False)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     revoke_reason = Column(Text, nullable=True)
-    issued_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    family_id = Column(UUID(as_uuid=True), nullable=True)
+    issued_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
 
     # Relationships
     user = relationship("User", back_populates="tokens")

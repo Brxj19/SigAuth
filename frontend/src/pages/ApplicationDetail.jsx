@@ -6,6 +6,7 @@ import { ArrowLeftIcon, PlusIcon, XIcon } from '../components/Icons';
 import PageHeader from '../components/PageHeader';
 import CopyButton from '../components/CopyButton';
 import ConfirmDialog from '../components/ConfirmDialog';
+import PermissionCheckbox from '../components/PermissionCheckbox';
 import { hasPermission as userHasPermission } from '../utils/permissions';
 
 const DEFAULT_SCOPES = ['openid', 'profile', 'email'];
@@ -36,9 +37,13 @@ export default function ApplicationDetail() {
   const [selectedGroup, setSelectedGroup] = useState('');
   const [allRoles, setAllRoles] = useState([]);
   const [roleMappings, setRoleMappings] = useState([]);
-  const [mappingForm, setMappingForm] = useState({ source_type: 'group', source_value: '', app_role: '' });
+  const [mappingForm, setMappingForm] = useState({ source_type: 'group', source_id: '', app_role: '' });
   const [mappingError, setMappingError] = useState('');
   const [savingMapping, setSavingMapping] = useState(false);
+  const [allowedPermissions, setAllowedPermissions] = useState([]);
+  const [registryByCategory, setRegistryByCategory] = useState(null);
+  const [savingAllowedPerms, setSavingAllowedPerms] = useState(false);
+  const [allowedPermsError, setAllowedPermsError] = useState('');
   const [configForm, setConfigForm] = useState(null);
   const [savingConfig, setSavingConfig] = useState(false);
   const [configError, setConfigError] = useState('');
@@ -49,10 +54,10 @@ export default function ApplicationDetail() {
   const [permissionMessage, setPermissionMessage] = useState('');
   const [confirmState, setConfirmState] = useState(null);
 
-  const canUpdateApp = isSuperAdmin || userHasPermission(claims, 'app:update');
-  const canDeleteApp = isSuperAdmin || userHasPermission(claims, 'app:delete');
-  const canAssignAppGroups = isSuperAdmin || userHasPermission(claims, 'app:group:assign');
-  const canUpdateAppGroups = isSuperAdmin || userHasPermission(claims, 'app:group:update');
+  const canUpdateApp = isSuperAdmin || userHasPermission(claims, 'org.apps.update');
+  const canDeleteApp = isSuperAdmin || userHasPermission(claims, 'org.apps.delete');
+  const canAssignAppGroups = isSuperAdmin || userHasPermission(claims, 'org.apps.groups.assign');
+  const canUpdateAppGroups = isSuperAdmin || userHasPermission(claims, 'org.apps.groups.update');
 
   const denyAction = (message = 'You do not have permission to perform this action.') => {
     setPermissionMessage(message);
@@ -94,12 +99,26 @@ export default function ApplicationDetail() {
     } catch {}
   };
 
+  const fetchAllowedPermissions = async () => {
+    const [allowedRes, regRes] = await Promise.allSettled([
+      api.get(`/api/v1/organizations/${orgId}/applications/${id}/allowed-permissions`),
+      api.get(`/api/v1/organizations/${orgId}/permissions?include_wildcards=false`),
+    ]);
+    if (allowedRes.status === 'fulfilled') {
+      setAllowedPermissions(allowedRes.value.data?.permissions || []);
+    }
+    if (regRes.status === 'fulfilled') {
+      setRegistryByCategory(regRes.value.data?.by_category || null);
+    }
+  };
+
   useEffect(() => {
     fetchApp();
     fetchAssignedGroups();
     fetchAllGroups();
     fetchAllRoles();
     fetchRoleMappings();
+    fetchAllowedPermissions();
   }, [id, orgId]);
 
   const handleRotateSecret = async () => {
@@ -173,27 +192,46 @@ export default function ApplicationDetail() {
       denyAction('You do not have permission to manage application role mappings.');
       return;
     }
-    const sourceValue = mappingForm.source_value.trim();
+    const sourceId = mappingForm.source_id;
     const appRole = mappingForm.app_role.trim();
-    if (!sourceValue || !appRole) {
-      setMappingError('Source value and app role are required.');
+    if (!sourceId || !appRole) {
+      setMappingError('Source group/role and app role are required.');
       return;
     }
 
     setSavingMapping(true);
     setMappingError('');
     try {
-      await api.post(`/api/v1/organizations/${orgId}/applications/${id}/role-mappings`, {
-        source_type: mappingForm.source_type,
-        source_value: sourceValue,
-        app_role: appRole,
-      });
-      setMappingForm({ source_type: mappingForm.source_type, source_value: '', app_role: '' });
+      const payload =
+        mappingForm.source_type === 'group'
+          ? { source_group_id: sourceId, app_role: appRole }
+          : { source_role_id: sourceId, app_role: appRole };
+      await api.post(`/api/v1/organizations/${orgId}/applications/${id}/role-mappings`, payload);
+      setMappingForm({ source_type: mappingForm.source_type, source_id: '', app_role: '' });
       await fetchRoleMappings();
     } catch (err) {
       setMappingError(err.response?.data?.detail?.error_description || 'Unable to create role mapping.');
     }
     setSavingMapping(false);
+  };
+
+  const saveAllowedPermissions = async () => {
+    if (!canUpdateApp) {
+      denyAction('You do not have permission to manage application allowed permissions.');
+      return;
+    }
+    setSavingAllowedPerms(true);
+    setAllowedPermsError('');
+    try {
+      const res = await api.put(
+        `/api/v1/organizations/${orgId}/applications/${id}/allowed-permissions`,
+        { permissions: allowedPermissions }
+      );
+      setAllowedPermissions(res.data?.permissions || []);
+    } catch (err) {
+      setAllowedPermsError(err.response?.data?.detail?.error_description || 'Unable to update allowed permissions.');
+    }
+    setSavingAllowedPerms(false);
   };
 
   const removeRoleMapping = async (mappingId) => {
@@ -213,9 +251,10 @@ export default function ApplicationDetail() {
   const typeColors = { web: 'badge-blue', spa: 'badge-purple', native: 'badge-teal', m2m: 'badge-orange' };
   const assignedGroupIds = new Set(groups.map(group => group.id));
   const availableGroups = allGroups.filter(group => !assignedGroupIds.has(group.id));
-  const assignedGroupNames = groups.map(group => group.name).sort((a, b) => a.localeCompare(b));
-  const availableRoleNames = allRoles.map(role => role.name).sort((a, b) => a.localeCompare(b));
-  const mappingSourceCandidates = mappingForm.source_type === 'group' ? assignedGroupNames : availableRoleNames;
+  const mappingSourceOptions =
+    mappingForm.source_type === 'group'
+      ? [...groups].sort((a, b) => a.name.localeCompare(b.name))
+      : [...allRoles].sort((a, b) => a.name.localeCompare(b.name));
 
   const updateConfigField = (field, value) => {
     setConfigForm(current => ({ ...current, [field]: value }));
@@ -723,7 +762,7 @@ export default function ApplicationDetail() {
                 }
                 const nextType = e.target.value;
                 setMappingError('');
-                setMappingForm({ source_type: nextType, source_value: '', app_role: mappingForm.app_role });
+                setMappingForm({ source_type: nextType, source_id: '', app_role: mappingForm.app_role });
               }}
               className="input-field"
               disabled={!canUpdateApp}
@@ -731,19 +770,21 @@ export default function ApplicationDetail() {
               <option value="group">From App Group</option>
               <option value="role">From Org Role</option>
             </select>
-            <input
-              list={`mapping-source-options-${mappingForm.source_type}`}
-              value={mappingForm.source_value}
-              onChange={e => updateMappingField('source_value', e.target.value)}
+            <select
+              value={mappingForm.source_id}
+              onChange={e => updateMappingField('source_id', e.target.value)}
               className="input-field"
-              placeholder={mappingForm.source_type === 'group' ? 'e.g. sigverse-admins' : 'e.g. org:admin'}
               disabled={!canUpdateApp}
-            />
-            <datalist id={`mapping-source-options-${mappingForm.source_type}`}>
-              {mappingSourceCandidates.map(name => (
-                <option key={name} value={name} />
+            >
+              <option value="">
+                {mappingForm.source_type === 'group' ? 'Select assigned group...' : 'Select organization role...'}
+              </option>
+              {mappingSourceOptions.map(item => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                </option>
               ))}
-            </datalist>
+            </select>
             <input
               value={mappingForm.app_role}
               onChange={e => updateMappingField('app_role', e.target.value)}
@@ -761,7 +802,7 @@ export default function ApplicationDetail() {
               <thead className="bg-slate-50">
                 <tr>
                   <th className="px-4 py-2 text-left text-xs font-semibold uppercase text-slate-500">Source Type</th>
-                  <th className="px-4 py-2 text-left text-xs font-semibold uppercase text-slate-500">Source Value</th>
+                  <th className="px-4 py-2 text-left text-xs font-semibold uppercase text-slate-500">Source</th>
                   <th className="px-4 py-2 text-left text-xs font-semibold uppercase text-slate-500">App Role</th>
                   <th className="px-4 py-2 text-right text-xs font-semibold uppercase text-slate-500">Action</th>
                 </tr>
@@ -771,7 +812,9 @@ export default function ApplicationDetail() {
                   <tr key={mapping.id}>
                     <td className="px-4 py-2 text-sm text-slate-700">{mapping.source_type}</td>
                     <td className="px-4 py-2">
-                      <span className="font-mono text-xs text-slate-700">{mapping.source_value}</span>
+                      <span className="font-mono text-xs text-slate-700">
+                        {mapping.source_name || mapping.source_group_id || mapping.source_role_id}
+                      </span>
                     </td>
                     <td className="px-4 py-2">
                       <span className="inline-flex rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700">
@@ -796,6 +839,37 @@ export default function ApplicationDetail() {
             </table>
           </div>
         </div>
+
+        <div className="card xl:col-span-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div>
+              <h2 className="text-lg font-semibold">Allowed Token Permissions</h2>
+              <p className="text-sm text-slate-500">
+                Tokens issued for this application carry only the intersection of user effective permissions and this allowlist. Leave empty to issue zero permissions (secure default).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={saveAllowedPermissions}
+              disabled={savingAllowedPerms || !canUpdateApp}
+              className={`btn-primary ${canUpdateApp ? '' : 'cursor-not-allowed opacity-55'}`}
+            >
+              {savingAllowedPerms ? 'Saving...' : `Save (${allowedPermissions.length})`}
+            </button>
+          </div>
+          {allowedPermsError && (
+            <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              {allowedPermsError}
+            </div>
+          )}
+          <PermissionCheckbox
+            registryByCategory={registryByCategory}
+            includeWildcards={false}
+            selected={allowedPermissions}
+            onChange={setAllowedPermissions}
+            disabled={!canUpdateApp}
+          />
+        </div>
       </div>
 
       <ConfirmDialog
@@ -815,7 +889,7 @@ export default function ApplicationDetail() {
           confirmState?.type === 'enable' ? 'This will re-enable sign-in for this application.' :
           confirmState?.type === 'delete' ? 'All tokens for this application will be revoked and the app will be soft-deleted.' :
           confirmState?.type === 'remove-group' ? `The group '${confirmState?.group?.name || ''}' will lose access to this application.` :
-          confirmState?.type === 'remove-role-mapping' ? `The mapping '${confirmState?.mapping?.source_value || ''} -> ${confirmState?.mapping?.app_role || ''}' will be removed.` :
+          confirmState?.type === 'remove-role-mapping' ? `The mapping '${confirmState?.mapping?.source_name || confirmState?.mapping?.source_group_id || confirmState?.mapping?.source_role_id || ''} -> ${confirmState?.mapping?.app_role || ''}' will be removed.` :
           ''
         }
         confirmLabel={

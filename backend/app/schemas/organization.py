@@ -8,7 +8,7 @@ from uuid import UUID
 
 class BootstrapAdminCreate(BaseModel):
     email: EmailStr
-    password: Optional[str] = Field(default=None, min_length=8)
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
     first_name: Optional[str] = None
     last_name: Optional[str] = None
 

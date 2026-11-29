@@ -105,11 +105,11 @@ export default function GroupDetail() {
   const availableRoles = allRoles.filter(r => !assignedRoleIds.has(r.id));
   const groupIsProtected = roles.some((role) => role.name === 'org:admin');
   const actorCanManageProtectedGroup = isSuperAdmin || hasRole(claims, 'org:admin');
-  const canManageMembers = hasPermission(claims, 'group:member:add') && hasPermission(claims, 'group:member:remove');
-  const canAssignRoles = hasPermission(claims, 'group:role:assign');
-  const canRemoveRoles = hasPermission(claims, 'group:role:update');
-  const canDeleteGroup = hasPermission(claims, 'group:delete');
-  const canUpdateGroup = hasPermission(claims, 'group:update');
+  const canManageMembers = hasPermission(claims, 'org.groups.members.add') && hasPermission(claims, 'org.groups.members.remove');
+  const canAssignRoles = hasPermission(claims, 'org.groups.roles.assign');
+  const canRemoveRoles = hasPermission(claims, 'org.groups.roles.update');
+  const canDeleteGroup = hasPermission(claims, 'org.groups.delete');
+  const canUpdateGroup = hasPermission(claims, 'org.groups.update');
   const blockProtectedGroupActions = groupIsProtected && !actorCanManageProtectedGroup;
   const canEditGroup = canUpdateGroup && !blockProtectedGroupActions;
   const canManageGroupRoles = (canAssignRoles || canRemoveRoles) && !blockProtectedGroupActions;

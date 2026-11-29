@@ -17,8 +17,12 @@ class AuditLog(Base):
     event_type = Column(Text, nullable=False)
     resource_type = Column(Text, nullable=True)
     resource_id = Column(Text, nullable=True)
+    ip_address = Column(Text, nullable=True)
+    user_agent = Column(Text, nullable=True)
     metadata_ = Column("metadata", JSON, default=dict)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
 
     __table_args__ = (
         Index("idx_audit_org", "org_id"),

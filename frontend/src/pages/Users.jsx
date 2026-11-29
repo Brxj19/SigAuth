@@ -24,8 +24,8 @@ export default function Users() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const debouncedSearch = useDebouncedValue(search, 300);
-  const canCreateUsers = userHasPermission(claims, 'user:create');
-  const canUpdateUsers = userHasPermission(claims, 'user:update');
+  const canCreateUsers = userHasPermission(claims, 'org.users.create');
+  const canUpdateUsers = userHasPermission(claims, 'org.users.update');
   const maxUsers = Number(planStatus?.limits?.max_users || 0);
   const userLimitReached = !!maxUsers && totalUsers >= maxUsers;
 

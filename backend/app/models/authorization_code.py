@@ -1,6 +1,5 @@
 """Authorization Code model for OIDC Authorization Code flow."""
 
-from datetime import datetime, timezone
 from sqlalchemy import Column, Text, DateTime, ForeignKey, ARRAY
 from sqlalchemy.dialects.postgresql import UUID
 

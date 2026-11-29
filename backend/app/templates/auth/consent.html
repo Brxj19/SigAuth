@@ -1,0 +1,68 @@
+{% extends "auth/base.html" %}
+
+{% block title %}{{ t.consent_title }} - {{ client_name }}{% endblock %}
+
+{% block body %}
+<div class="shell" role="main" id="main-content">
+    <section class="context" aria-label="{{ t.consent_required }}">
+        <div class="eyebrow">{{ t.consent_required }}</div>
+        <h1>{{ client_name }} {{ t.consent_heading }}</h1>
+        <p class="context-copy">{{ t.consent_context_copy }}</p>
+        <div class="client-card">
+            <div class="client-top">
+                {% if client_logo_url %}
+                <img src="{{ client_logo_url }}" alt="{{ client_name }} logo" class="client-logo-image" />
+                {% else %}
+                <div class="client-logo-fallback" aria-hidden="true">{{ client_name[:2]|upper }}</div>
+                {% endif %}
+                <div>
+                    <div class="client-label">{{ t.requesting_application }}</div>
+                    <div class="client-name">{{ client_name }}</div>
+                    <div class="client-host">{{ redirect_host or t.unknown_host }}</div>
+                </div>
+            </div>
+            <div class="scope-panel">
+                <h2>{{ t.requesting_access }}</h2>
+                <ul class="scope-list" aria-label="{{ t.requested_permissions }}">
+                    {% for scope in scopes %}
+                    <li class="scope-item">
+                        <div class="scope-icon" aria-hidden="true"></div>
+                        <div>
+                            <strong>{{ scope.label }}</strong>
+                            <p>{{ scope.description }}</p>
+                        </div>
+                    </li>
+                    {% endfor %}
+                </ul>
+            </div>
+        </div>
+    </section>
+    <section class="signin" aria-label="{{ t.consent_title }}">
+        <div class="brand-row">
+            <div class="brand-lock">
+                <img src="{{ product_logo_url }}" alt="{{ product_name }} logo" />
+            </div>
+            <div class="brand-copy">
+                <strong>{{ product_name }}</strong>
+                <span>{{ product_tagline }}</span>
+            </div>
+        </div>
+        <h2>{{ t.approve_access }}</h2>
+        <p class="subtitle">{{ t.signed_in_as }} <strong>{{ user_email }}</strong></p>
+        <p class="subtitle">{{ t.consent_allow_message|format_html(client_name=client_name) }}</p>
+        <form method="POST" action="/api/v1/authorize/consent" aria-label="{{ t.approve_form }}">
+            <input type="hidden" name="tx" value="{{ tx_id }}" />
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <input type="hidden" name="decision" value="approve" />
+            <button type="submit">{{ t.authorize }}</button>
+        </form>
+        <form method="POST" action="/api/v1/authorize/consent" style="margin-top:.5rem" aria-label="{{ t.deny_form }}">
+            <input type="hidden" name="tx" value="{{ tx_id }}" />
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <input type="hidden" name="decision" value="deny" />
+            <button type="submit" style="background:#f3f4f6;color:#374151;border:1px solid #d1d5db;box-shadow:none">{{ t.deny }}</button>
+        </form>
+        <p class="disclosure">{{ t.consent_disclosure }}</p>
+    </section>
+</div>
+{% endblock %}

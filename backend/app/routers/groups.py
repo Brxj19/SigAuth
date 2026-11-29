@@ -3,14 +3,16 @@
 from typing import Optional
 from uuid import UUID
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dependencies import get_db, require_permission
+from app.dependencies import get_db, get_redis, require_permission
 from app.models.group import GroupMember, GroupRole
 from app.models.role import Role
 from app.models.user import User
+from app.routers.roles import build_role_response
 from app.schemas.group import (
     GroupCreate, GroupUpdate, GroupResponse, GroupListResponse,
     GroupMemberAdd, GroupRoleAssign,
@@ -22,6 +24,13 @@ from app.services.group_service import (
     assign_roles, remove_role, get_group_roles,
 )
 from app.services.organization_service import get_organization
+from app.services.permission_service import (
+    has_permission,
+    invalidate_org_permissions,
+    invalidate_user_permissions,
+    resolve_role_denied_concrete_permissions,
+    resolve_role_effective_permissions,
+)
 from app.services.role_service import get_role
 from app.services.audit_service import write_audit_event
 from app.services.notification_service import send_admin_activity_notification, send_notification_event
@@ -42,8 +51,19 @@ async def _group_has_protected_role(db: AsyncSession, group_id: UUID) -> bool:
     return any(role.name in PROTECTED_ROLE_NAMES for role in roles)
 
 
-async def _ensure_group_manageable(db: AsyncSession, current_user: dict, group_id: UUID) -> None:
-    if await _group_has_protected_role(db, group_id) and not _can_manage_protected_access(current_user):
+async def _ensure_group_manageable(
+    db: AsyncSession,
+    org_id: UUID,
+    current_user: dict,
+    group_id: UUID,
+    *,
+    check_denies: bool = False,
+) -> None:
+    if current_user.get("is_super_admin"):
+        return
+
+    group_roles = await get_group_roles(db, group_id)
+    if any(role.name in PROTECTED_ROLE_NAMES for role in group_roles) and not _can_manage_protected_access(current_user):
         raise HTTPException(
             status_code=403,
             detail={
@@ -51,6 +71,32 @@ async def _ensure_group_manageable(db: AsyncSession, current_user: dict, group_i
                 "error_description": "Only organization admins can manage groups that grant administrator access.",
             },
         )
+
+    caller_perms = set(current_user.get("permissions") or [])
+    for role in group_roles:
+        role_effective = await resolve_role_effective_permissions(db, role.id, org_id)
+        if any(not has_permission(caller_perms, p) for p in role_effective):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "privilege_escalation_forbidden",
+                    "error_description": (
+                        f"Cannot manage this group because role '{role.name}' grants permissions you do not hold."
+                    ),
+                },
+            )
+        if check_denies:
+            role_denied = await resolve_role_denied_concrete_permissions(db, role.id, org_id)
+            if any(not has_permission(caller_perms, p) for p in role_denied):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "privilege_escalation_forbidden",
+                        "error_description": (
+                            f"Cannot remove membership or delete this group because role '{role.name}' enforces deny rules you cannot override."
+                        ),
+                    },
+                )
 
 
 async def _resolve_org_roles_or_404(db: AsyncSession, org_id: UUID, role_ids: list[UUID]):
@@ -182,6 +228,7 @@ async def _ensure_group_role_changes_safe(
     group,
     current_user: dict,
     roles_to_change: list[Role],
+    is_removal: bool = False,
 ) -> None:
     current_user_id = current_user.get("user_id")
     current_user_role_names = {str(role) for role in (current_user.get("roles") or [])}
@@ -205,6 +252,36 @@ async def _ensure_group_role_changes_safe(
                 "error_description": "Only organization admins can assign or remove manager roles on groups.",
             },
         )
+
+    # Delegation-bound dominance check: prevents privilege escalation via custom roles inheriting admin roles,
+    # and prevents deny-shedding when detaching a role with explicit deny rules.
+    if not current_user.get("is_super_admin"):
+        caller_perms = set(current_user.get("permissions") or [])
+        for target_role in roles_to_change:
+            role_effective = await resolve_role_effective_permissions(db, target_role.id, org_id)
+            excess = sorted(p for p in role_effective if not has_permission(caller_perms, p))
+            if excess:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "privilege_escalation_forbidden",
+                        "error_description": (
+                            f"Cannot assign or remove role '{target_role.name}' because it grants permissions you do not hold."
+                        ),
+                    },
+                )
+            if is_removal:
+                role_denied = await resolve_role_denied_concrete_permissions(db, target_role.id, org_id)
+                if any(not has_permission(caller_perms, p) for p in role_denied):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "privilege_escalation_forbidden",
+                            "error_description": (
+                                f"Cannot remove role '{target_role.name}' because it enforces deny rules you cannot override."
+                            ),
+                        },
+                    )
 
     if not current_user_id:
         return
@@ -230,23 +307,13 @@ async def _ensure_group_role_changes_safe(
             },
         )
 
-    bootstrap_admin_user_id = await _resolve_bootstrap_admin_user_id(db, org_id, org_settings)
-    if bootstrap_admin_user_id and target_user_id == bootstrap_admin_user_id:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "bootstrap_admin_removal_forbidden",
-                "error_description": "The first organization admin cannot be removed from the admins group.",
-            },
-        )
-
 
 @router.get("")
 async def list_groups_endpoint(
     org_id: UUID,
     limit: int = Query(25, ge=1, le=100),
     cursor: Optional[str] = Query(None),
-    current_user: dict = Depends(require_permission("group:read")),
+    current_user: dict = Depends(require_permission("org.groups.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List all groups with member_count."""
@@ -258,7 +325,7 @@ async def list_groups_endpoint(
 async def create_group_endpoint(
     org_id: UUID,
     body: GroupCreate,
-    current_user: dict = Depends(require_permission("group:create")),
+    current_user: dict = Depends(require_permission("org.groups.create")),
     db: AsyncSession = Depends(get_db),
 ):
     """Create a group."""
@@ -269,6 +336,15 @@ async def create_group_endpoint(
             status_code=409,
             detail={"error": "group_conflict", "error_description": str(exc)},
         )
+    await write_audit_event(
+        db,
+        "group.created",
+        "group",
+        str(group.id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"group_id": str(group.id), "name": group.name},
+    )
     return GroupResponse(
         id=group.id, org_id=group.org_id, name=group.name,
         description=group.description, member_count=0,
@@ -281,12 +357,12 @@ async def update_group_endpoint(
     org_id: UUID,
     group_id: UUID,
     body: GroupUpdate,
-    current_user: dict = Depends(require_permission("group:update")),
+    current_user: dict = Depends(require_permission("org.groups.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Update group name/description."""
     group = await _get_org_group_or_404(db, org_id, group_id)
-    await _ensure_group_manageable(db, current_user, group.id)
+    await _ensure_group_manageable(db, org_id, current_user, group.id)
     previous_name = group.name
     previous_description = group.description
     try:
@@ -332,13 +408,31 @@ async def update_group_endpoint(
 async def delete_group_endpoint(
     org_id: UUID,
     group_id: UUID,
-    current_user: dict = Depends(require_permission("group:delete")),
+    current_user: dict = Depends(require_permission("org.groups.delete")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Delete group (cascades memberships and role assignments)."""
     group = await _get_org_group_or_404(db, org_id, group_id)
-    await _ensure_group_manageable(db, current_user, group.id)
+    await _ensure_group_manageable(db, org_id, current_user, group.id, check_denies=True)
+    group_name = group.name
+    prior_roles = await get_group_roles(db, group_id)
     await delete_group(db, group_id)
+    await write_audit_event(
+        db,
+        "group.deleted",
+        "group",
+        str(group_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={
+            "group_id": str(group_id),
+            "name": group_name,
+            "role_ids": [str(r.id) for r in prior_roles],
+        },
+    )
+    await db.commit()
+    await invalidate_org_permissions(redis, org_id)
     return {"message": "Group deleted"}
 
 
@@ -348,7 +442,7 @@ async def list_members_endpoint(
     group_id: UUID,
     limit: int = Query(25, ge=1, le=100),
     cursor: Optional[str] = Query(None),
-    current_user: dict = Depends(require_permission("group:read")),
+    current_user: dict = Depends(require_permission("org.groups.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List users in group (paginated)."""
@@ -365,14 +459,34 @@ async def add_members_endpoint(
     org_id: UUID,
     group_id: UUID,
     body: GroupMemberAdd,
-    current_user: dict = Depends(require_permission("group:member:add")),
+    current_user: dict = Depends(require_permission("org.groups.members.add")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
-    """Add users to a group."""
+    """Add users to a group (enforces tenant isolation on all user_ids)."""
     group = await _get_org_group_or_404(db, org_id, group_id)
-    await _ensure_group_manageable(db, current_user, group.id)
+    await _ensure_group_manageable(db, org_id, current_user, group.id)
 
-    conflicts = await get_application_group_membership_conflicts(db, group_id, body.user_ids)
+    # Verify every target user belongs to this org and is not soft-deleted
+    requested_ids = list(dict.fromkeys(body.user_ids))
+    org_users_res = await db.execute(
+        select(User.id).where(
+            User.id.in_(requested_ids),
+            User.org_id == org_id,
+            User.deleted_at.is_(None),
+        )
+    )
+    valid_user_ids = {row[0] for row in org_users_res.fetchall()}
+    if len(valid_user_ids) != len(requested_ids):
+        raise HTTPException(
+            404,
+            detail={
+                "error": "not_found",
+                "error_description": "One or more users were not found in this organization",
+            },
+        )
+
+    conflicts = await get_application_group_membership_conflicts(db, group_id, requested_ids)
     if conflicts:
         first_conflict = conflicts[0]
         raise HTTPException(
@@ -388,7 +502,7 @@ async def add_members_endpoint(
             },
         )
 
-    added = await add_members(db, group_id, body.user_ids)
+    added = await add_members(db, group_id, requested_ids)
 
     await write_audit_event(
         db, "group.member_added", "group", str(group_id),
@@ -414,6 +528,10 @@ async def add_members_endpoint(
             message=f"{current_user.get('email', 'An admin')} added {len(added)} user(s) to group '{group.name}'.",
         )
 
+    await db.commit()
+    for uid in added:
+        await invalidate_user_permissions(redis, org_id, uid)
+
     return {"message": f"Added {len(added)} members", "added": [str(uid) for uid in added]}
 
 
@@ -422,12 +540,13 @@ async def remove_member_endpoint(
     org_id: UUID,
     group_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("group:member:remove")),
+    current_user: dict = Depends(require_permission("org.groups.members.remove")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Remove a user from a group."""
     group = await _get_org_group_or_404(db, org_id, group_id)
-    await _ensure_group_manageable(db, current_user, group.id)
+    await _ensure_group_manageable(db, org_id, current_user, group.id, check_denies=True)
     await _ensure_bootstrap_admin_membership_removable(
         db,
         org_id=org_id,
@@ -445,6 +564,15 @@ async def remove_member_endpoint(
     success = await remove_member(db, group_id, user_id)
     if not success:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Member not found in group"})
+    await write_audit_event(
+        db,
+        "group.member_removed",
+        "group",
+        str(group_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"group_id": str(group_id), "user_id": str(user_id)},
+    )
     user = await db.get(User, user_id)
     if user:
         await send_notification_event(
@@ -461,6 +589,8 @@ async def remove_member_endpoint(
         title="Group membership changed",
         message=f"{current_user.get('email', 'An admin')} removed a user from group '{group.name}'.",
     )
+    await db.commit()
+    await invalidate_user_permissions(redis, org_id, user_id)
     return {"message": "Member removed"}
 
 
@@ -469,12 +599,13 @@ async def assign_roles_endpoint(
     org_id: UUID,
     group_id: UUID,
     body: GroupRoleAssign,
-    current_user: dict = Depends(require_permission("group:role:assign")),
+    current_user: dict = Depends(require_permission("org.groups.roles.assign")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Assign roles to a group."""
     group = await _get_org_group_or_404(db, org_id, group_id)
-    await _ensure_group_manageable(db, current_user, group.id)
+    await _ensure_group_manageable(db, org_id, current_user, group.id)
     roles = await _resolve_org_roles_or_404(db, org_id, body.role_ids)
     await _ensure_group_role_changes_safe(
         db,
@@ -513,6 +644,8 @@ async def assign_roles_endpoint(
             message=f"{current_user.get('email', 'An admin')} assigned {len(assigned)} role(s) to group '{group.name}'.",
         )
 
+    await db.commit()
+    await invalidate_org_permissions(redis, org_id)
     return {"message": f"Assigned {len(assigned)} roles", "assigned": [str(rid) for rid in assigned]}
 
 
@@ -521,25 +654,37 @@ async def remove_role_endpoint(
     org_id: UUID,
     group_id: UUID,
     role_id: UUID,
-    current_user: dict = Depends(require_permission("group:role:update")),
+    current_user: dict = Depends(require_permission("org.groups.roles.update")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Remove a role from a group."""
     group = await _get_org_group_or_404(db, org_id, group_id)
-    role = await get_role(db, role_id)
-    if not role or role.org_id != org_id:
+    role = await get_role(db, role_id, org_id=org_id)
+    if not role:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Role not found"})
-    await _ensure_group_manageable(db, current_user, group.id)
+    await _ensure_group_manageable(db, org_id, current_user, group.id, check_denies=True)
     await _ensure_group_role_changes_safe(
         db,
         org_id=org_id,
         group=group,
         current_user=current_user,
         roles_to_change=[role],
+        is_removal=True,
     )
     success = await remove_role(db, group_id, role_id)
     if not success:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Role not assigned to group"})
+
+    await write_audit_event(
+        db,
+        "group.role_removed",
+        "group",
+        str(group_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"group_id": str(group_id), "role_id": str(role_id)},
+    )
 
     member_rows = await db.execute(
         select(User).join(GroupMember, GroupMember.user_id == User.id).where(GroupMember.group_id == group_id)
@@ -559,6 +704,8 @@ async def remove_role_endpoint(
         title="Group roles updated",
         message=f"{current_user.get('email', 'An admin')} removed a role from group '{group.name}'.",
     )
+    await db.commit()
+    await invalidate_org_permissions(redis, org_id)
     return {"message": "Role removed from group"}
 
 
@@ -566,11 +713,10 @@ async def remove_role_endpoint(
 async def list_group_roles_endpoint(
     org_id: UUID,
     group_id: UUID,
-    current_user: dict = Depends(require_permission("group:read")),
+    current_user: dict = Depends(require_permission("org.groups.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Get all roles assigned to a group."""
-    from app.schemas.role import RoleResponse
     await _get_org_group_or_404(db, org_id, group_id)
     roles = await get_group_roles(db, group_id)
-    return {"data": [RoleResponse.model_validate(r) for r in roles]}
+    return {"data": [await build_role_response(db, r) for r in roles]}

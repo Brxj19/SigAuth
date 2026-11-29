@@ -1,4 +1,12 @@
-"""Dynamic CORS middleware based on registered application redirect URIs."""
+"""Dynamic CORS middleware based on registered application redirect URIs.
+
+Security invariant (SEC-01):
+- Access-Control-Allow-Credentials: true is granted ONLY to trusted console origins
+  (ADMIN_CONSOLE_URL, plus local dev ports when ENVIRONMENT == "development").
+- Third-party tenant application redirect_uri origins receive non-credentialed CORS
+  so SPAs can call OAuth/OIDC Bearer endpoints without enabling cross-tenant cookie CSRF
+  against cookie-authenticated Admin Console APIs.
+"""
 
 from __future__ import annotations
 
@@ -7,19 +15,19 @@ import time
 from typing import Iterable
 from urllib.parse import urlparse
 
+from sqlalchemy import select
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import PlainTextResponse
-from sqlalchemy import select
 
 from app.config import settings
 from app.database import async_session_factory
 from app.models.application import Application
 
-
-DEFAULT_ALLOWED_ORIGINS = {
-    settings.ADMIN_CONSOLE_URL.rstrip("/"),
+_DEV_LOCAL_ORIGINS = {
     "http://localhost:3000",
+    "http://localhost:3001",
     "http://127.0.0.1:3000",
+    "http://127.0.0.1:3001",
     "http://localhost:4000",
     "http://localhost:4001",
     "http://localhost:4101",
@@ -30,6 +38,13 @@ DEFAULT_ALLOWED_ORIGINS = {
     "http://127.0.0.1:5174",
     "http://127.0.0.1:5175",
 }
+
+DEFAULT_EXPOSE_HEADERS = [
+    "X-RateLimit-Limit",
+    "X-RateLimit-Remaining",
+    "X-RateLimit-Reset",
+    "Retry-After",
+]
 
 
 def _origin_from_uri(uri: str | None) -> str | None:
@@ -42,6 +57,20 @@ def _origin_from_uri(uri: str | None) -> str | None:
         return None
 
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _get_credentialed_origins() -> set[str]:
+    """Return origins permitted to send credentialed (cookie) cross-origin requests."""
+    origins: set[str] = set()
+    admin_origin = _origin_from_uri(settings.ADMIN_CONSOLE_URL)
+    if admin_origin:
+        origins.add(admin_origin)
+    issuer_origin = _origin_from_uri(settings.ISSUER_URL)
+    if issuer_origin:
+        origins.add(issuer_origin)
+    if settings.is_development:
+        origins.update(_DEV_LOCAL_ORIGINS)
+    return origins
 
 
 def _append_vary(existing: str | None, value: str) -> str:
@@ -67,15 +96,17 @@ class DynamicCORSMiddleware:
     ):
         self.app = app
         self.allow_credentials = allow_credentials
-        self.allow_methods = ", ".join(allow_methods or ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
-        self.expose_headers = ", ".join(expose_headers or ["*"])
+        self.allow_methods = ", ".join(
+            allow_methods or ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        )
+        self.expose_headers = ", ".join(expose_headers or DEFAULT_EXPOSE_HEADERS)
         self.refresh_interval_seconds = refresh_interval_seconds
-        self._cached_origins = set(DEFAULT_ALLOWED_ORIGINS)
+        self._cached_origins = _get_credentialed_origins()
         self._last_refresh = 0.0
         self._refresh_lock = asyncio.Lock()
 
     async def _load_registered_origins(self) -> set[str]:
-        origins = set(DEFAULT_ALLOWED_ORIGINS)
+        origins = _get_credentialed_origins()
 
         async with async_session_factory() as session:
             result = await session.execute(select(Application.redirect_uris))
@@ -114,8 +145,12 @@ class DynamicCORSMiddleware:
             await self.app(scope, receive, send)
             return
 
+        normalized_origin = origin.rstrip("/")
         allowed_origins = await self._get_allowed_origins()
-        is_allowed = origin.rstrip("/") in allowed_origins
+        is_allowed = normalized_origin in allowed_origins
+        allow_creds = self.allow_credentials and (
+            normalized_origin in _get_credentialed_origins()
+        )
 
         if scope["method"] == "OPTIONS" and headers.get("access-control-request-method"):
             if not is_allowed:
@@ -124,26 +159,35 @@ class DynamicCORSMiddleware:
                 return
 
             response = PlainTextResponse("", status_code=204)
-            self._apply_cors_headers(response.headers, origin, headers)
+            self._apply_cors_headers(response.headers, origin, headers, allow_creds=allow_creds)
             await response(scope, receive, send)
             return
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start" and is_allowed:
                 mutable_headers = MutableHeaders(scope=message)
-                self._apply_cors_headers(mutable_headers, origin, headers)
+                self._apply_cors_headers(
+                    mutable_headers, origin, headers, allow_creds=allow_creds
+                )
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
 
-    def _apply_cors_headers(self, headers: MutableHeaders, origin: str, request_headers: Headers) -> None:
+    def _apply_cors_headers(
+        self,
+        headers: MutableHeaders,
+        origin: str,
+        request_headers: Headers,
+        *,
+        allow_creds: bool,
+    ) -> None:
         headers["Access-Control-Allow-Origin"] = origin
         headers["Access-Control-Allow-Methods"] = self.allow_methods
         headers["Access-Control-Expose-Headers"] = self.expose_headers
         headers["Vary"] = _append_vary(headers.get("Vary"), "Origin")
 
         requested_headers = request_headers.get("access-control-request-headers")
-        headers["Access-Control-Allow-Headers"] = requested_headers or "*"
+        headers["Access-Control-Allow-Headers"] = requested_headers or "Authorization, Content-Type"
 
-        if self.allow_credentials:
+        if allow_creds:
             headers["Access-Control-Allow-Credentials"] = "true"

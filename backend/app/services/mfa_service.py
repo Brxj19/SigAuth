@@ -14,11 +14,14 @@ from uuid import UUID
 
 import redis.asyncio as aioredis
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.branding import PRODUCT_NAME
 from app.config import settings
+from app.models.org_security_policy import OrgSecurityPolicy
 from app.models.user import User
+from app.models.user_mfa_method import UserMfaMethod
 from app.services.organization_service import get_organization
 
 MFA_ISSUER_NAME = PRODUCT_NAME
@@ -104,7 +107,9 @@ def generate_recovery_codes(count: int = MFA_RECOVERY_CODE_COUNT) -> list[str]:
     codes: list[str] = []
     for _ in range(count):
         segments = [
-            "".join(secrets.choice(MFA_RECOVERY_ALPHABET) for _ in range(MFA_RECOVERY_SEGMENT_LENGTH))
+            "".join(
+                secrets.choice(MFA_RECOVERY_ALPHABET) for _ in range(MFA_RECOVERY_SEGMENT_LENGTH)
+            )
             for _ in range(MFA_RECOVERY_SEGMENTS)
         ]
         codes.append("-".join(segments))
@@ -143,7 +148,9 @@ def count_recovery_codes(serialized_codes: Optional[str]) -> int:
     return len(_deserialize_recovery_codes(serialized_codes))
 
 
-def verify_and_consume_recovery_code(serialized_codes: Optional[str], candidate_code: str) -> tuple[bool, Optional[str], int]:
+def verify_and_consume_recovery_code(
+    serialized_codes: Optional[str], candidate_code: str
+) -> tuple[bool, Optional[str], int]:
     """Verify and consume a recovery code if it matches."""
     stored_hashes = _deserialize_recovery_codes(serialized_codes)
     if not stored_hashes:
@@ -152,7 +159,7 @@ def verify_and_consume_recovery_code(serialized_codes: Optional[str], candidate_
     candidate_hash = _hash_recovery_code(candidate_code)
     for index, stored_hash in enumerate(stored_hashes):
         if hmac.compare_digest(stored_hash, candidate_hash):
-            remaining_hashes = stored_hashes[:index] + stored_hashes[index + 1:]
+            remaining_hashes = stored_hashes[:index] + stored_hashes[index + 1 :]
             updated = json.dumps(remaining_hashes) if remaining_hashes else None
             return True, updated, len(remaining_hashes)
     return False, serialized_codes, len(stored_hashes)
@@ -167,8 +174,8 @@ def _totp_at_counter(secret: str, counter: int, digits: int = MFA_CODE_DIGITS) -
     msg = struct.pack(">Q", counter)
     digest = hmac.new(key, msg, hashlib.sha1).digest()
     offset = digest[-1] & 0x0F
-    code_int = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
-    return str(code_int % (10 ** digits)).zfill(digits)
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10**digits)).zfill(digits)
 
 
 def verify_totp_code(secret: str, code: str, at_time: Optional[int] = None) -> bool:
@@ -185,13 +192,90 @@ def verify_totp_code(secret: str, code: str, at_time: Optional[int] = None) -> b
     return False
 
 
+async def get_user_totp_method(db: AsyncSession, user_id: UUID) -> Optional[UserMfaMethod]:
+    """Return the user's verified TOTP method, if any."""
+    result = await db.execute(
+        select(UserMfaMethod).where(
+            UserMfaMethod.user_id == user_id,
+            UserMfaMethod.method_type == "totp",
+            UserMfaMethod.verified.is_(True),
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_user_recovery_method(db: AsyncSession, user_id: UUID) -> Optional[UserMfaMethod]:
+    """Return the user's recovery_codes method, if any."""
+    result = await db.execute(
+        select(UserMfaMethod).where(
+            UserMfaMethod.user_id == user_id,
+            UserMfaMethod.method_type == "recovery_codes",
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def save_totp_method(
+    db: AsyncSession,
+    user_id: UUID,
+    encrypted_secret: str,
+) -> UserMfaMethod:
+    """Create or replace a user's TOTP method."""
+    existing = await get_user_totp_method(db, user_id)
+    if existing:
+        existing.secret = encrypted_secret
+        existing.verified = True
+        await db.flush()
+        return existing
+    method = UserMfaMethod(
+        user_id=user_id,
+        method_type="totp",
+        secret=encrypted_secret,
+        is_default=True,
+        verified=True,
+    )
+    db.add(method)
+    await db.flush()
+    return method
+
+
+async def save_recovery_codes(
+    db: AsyncSession,
+    user_id: UUID,
+    serialized_codes: str,
+) -> UserMfaMethod:
+    """Create or replace a user's recovery codes method."""
+    existing = await get_user_recovery_method(db, user_id)
+    if existing:
+        existing.secret = serialized_codes
+        await db.flush()
+        return existing
+    method = UserMfaMethod(
+        user_id=user_id,
+        method_type="recovery_codes",
+        secret=serialized_codes,
+        is_default=False,
+        verified=True,
+    )
+    db.add(method)
+    await db.flush()
+    return method
+
+
+async def clear_mfa_methods(db: AsyncSession, user_id: UUID) -> None:
+    """Remove all MFA methods for a user (disable MFA)."""
+    result = await db.execute(select(UserMfaMethod).where(UserMfaMethod.user_id == user_id))
+    for method in result.scalars().all():
+        await db.delete(method)
+    await db.flush()
+
+
 async def get_mfa_requirement(db: AsyncSession, user: User) -> str:
     """Return one of: none, verify, setup."""
-    org = await get_organization(db, user.org_id)
-    org_settings = org.settings if org else {}
-    org_enforced = isinstance(org_settings, dict) and bool(org_settings.get("enforce_mfa"))
+    org_enforced = await is_org_mfa_enforced(db, user)
+    totp = await get_user_totp_method(db, user.id)
 
-    if user.mfa_enabled and user.mfa_secret:
+    if user.mfa_enabled and totp:
         return "verify"
     if org_enforced:
         return "setup"
@@ -200,22 +284,32 @@ async def get_mfa_requirement(db: AsyncSession, user: User) -> str:
 
 async def is_org_mfa_enforced(db: AsyncSession, user: User) -> bool:
     """Whether the user's tenant currently requires MFA."""
+    result = await db.execute(
+        select(OrgSecurityPolicy).where(OrgSecurityPolicy.org_id == user.org_id)
+    )
+    policy = result.scalar_one_or_none()
+    if policy:
+        return policy.enforce_mfa
+    # Fallback to org.settings for backward compat during migration
     org = await get_organization(db, user.org_id)
     org_settings = org.settings if org else {}
     return isinstance(org_settings, dict) and bool(org_settings.get("enforce_mfa"))
 
 
+MFA_CHALLENGE_MAX_ATTEMPTS = 5
+
+
 async def cache_pending_mfa_setup(redis: aioredis.Redis, user_id: UUID, secret: str) -> None:
-    """Cache a pending setup secret for an authenticated user."""
+    """Cache an encrypted pending setup secret for an authenticated user (SEC-10)."""
     await redis.set(
         f"mfa_setup:{user_id}",
-        json.dumps({"secret": secret}),
+        json.dumps({"secret_encrypted": encrypt_totp_secret(secret)}),
         ex=MFA_SETUP_CACHE_TTL_SECONDS,
     )
 
 
 async def get_pending_mfa_setup(redis: aioredis.Redis, user_id: UUID) -> Optional[str]:
-    """Get a cached pending setup secret."""
+    """Get and decrypt a cached pending setup secret."""
     payload = await redis.get(f"mfa_setup:{user_id}")
     if not payload:
         return None
@@ -223,6 +317,12 @@ async def get_pending_mfa_setup(redis: aioredis.Redis, user_id: UUID) -> Optiona
         data = json.loads(payload)
     except json.JSONDecodeError:
         return None
+    encrypted = data.get("secret_encrypted")
+    if encrypted:
+        try:
+            return decrypt_totp_secret(str(encrypted))
+        except Exception:
+            return None
     return str(data.get("secret") or "")
 
 
@@ -244,7 +344,7 @@ async def create_mfa_challenge(
     state: Optional[str] = None,
     pending_secret: Optional[str] = None,
 ) -> str:
-    """Create a short-lived MFA challenge for login or authorize flows."""
+    """Create a short-lived MFA challenge for login or authorize flows (encrypted secret)."""
     token = secrets.token_urlsafe(32)
     payload: dict[str, Any] = {
         "user_id": str(user_id),
@@ -255,22 +355,93 @@ async def create_mfa_challenge(
         "ip_address": ip_address,
         "user_agent": user_agent,
         "state": state,
+        "attempts": 0,
     }
     if pending_secret:
-        payload["pending_secret"] = pending_secret
+        payload["pending_secret_encrypted"] = encrypt_totp_secret(pending_secret)
     await redis.set(f"mfa_challenge:{token}", json.dumps(payload), ex=MFA_CHALLENGE_TTL_SECONDS)
     return token
 
 
-async def get_mfa_challenge(redis: aioredis.Redis, challenge_token: str) -> Optional[dict[str, Any]]:
-    """Return MFA challenge payload from Redis."""
+async def get_mfa_challenge(
+    redis: aioredis.Redis, challenge_token: str
+) -> Optional[dict[str, Any]]:
+    """Return MFA challenge payload from Redis (decrypting pending_secret in memory)."""
     payload = await redis.get(f"mfa_challenge:{challenge_token}")
     if not payload:
         return None
     try:
-        return json.loads(payload)
+        data = json.loads(payload)
     except json.JSONDecodeError:
         return None
+    if isinstance(data, dict) and data.get("pending_secret_encrypted"):
+        try:
+            data["pending_secret"] = decrypt_totp_secret(str(data["pending_secret_encrypted"]))
+        except Exception:
+            return None
+    return data
+
+
+_INCR_CHALLENGE_ATTEMPT_LUA = """
+local key = KEYS[1]
+local max_attempts = tonumber(ARGV[1])
+local raw = redis.call('GET', key)
+if not raw then
+    return 1
+end
+local ok, data = pcall(cjson.decode, raw)
+if not ok or type(data) ~= 'table' then
+    redis.call('DEL', key)
+    return 1
+end
+local attempts = (tonumber(data['attempts']) or 0) + 1
+if attempts >= max_attempts then
+    redis.call('DEL', key)
+    return 1
+end
+data['attempts'] = attempts
+redis.call('SET', key, cjson.encode(data), 'KEEPTTL', 'XX')
+return 0
+"""
+
+
+async def record_failed_mfa_challenge_attempt(
+    redis: aioredis.Redis,
+    challenge_token: str,
+    *,
+    max_attempts: int = MFA_CHALLENGE_MAX_ATTEMPTS,
+) -> bool:
+    """Atomically increment failed attempts on an MFA challenge without extending TTL.
+
+    Returns True if the challenge was exhausted/expired and deleted.
+    """
+    key = f"mfa_challenge:{challenge_token}"
+    if hasattr(redis, "eval"):
+        exhausted = await redis.eval(_INCR_CHALLENGE_ATTEMPT_LUA, 1, key, str(max_attempts))
+        return bool(int(exhausted))
+
+    # Fallback for lightweight in-memory test doubles
+    raw = await redis.get(key)
+    if not raw:
+        return True
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        await redis.delete(key)
+        return True
+
+    attempts = int(data.get("attempts") or 0) + 1
+    if attempts >= max_attempts:
+        await redis.delete(key)
+        return True
+
+    data["attempts"] = attempts
+    ttl = await redis.ttl(key) if hasattr(redis, "ttl") else MFA_CHALLENGE_TTL_SECONDS
+    if ttl is not None and int(ttl) <= 0:
+        await redis.delete(key)
+        return True
+    await redis.set(key, json.dumps(data), ex=int(ttl or MFA_CHALLENGE_TTL_SECONDS), xx=True)
+    return False
 
 
 async def delete_mfa_challenge(redis: aioredis.Redis, challenge_token: str) -> None:

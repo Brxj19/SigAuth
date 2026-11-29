@@ -8,9 +8,13 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.models.token import Token
-from app.utils.jwt_utils import sign_id_token, sign_access_token, verify_token
+from app.services.security_events import (
+    log_token_family_revoked,
+    log_token_issued,
+    log_token_revoked,
+)
+from app.utils.jwt_utils import sign_access_token, sign_id_token, verify_token
 
 
 async def issue_id_token(
@@ -33,10 +37,13 @@ async def issue_id_token(
     app_roles: list[str],
     scopes: list[str],
     nonce: Optional[str] = None,
+    at_hash: Optional[str] = None,
+    auth_time: Optional[int] = None,
     lifetime: Optional[int] = None,
+    family_id: Optional[UUID] = None,
 ) -> tuple[str, str, int]:
     """Issue an ID token and record it in the tokens table.
-    
+
     Returns (token_string, jti, expires_in)
     """
     token_str, jti, expires_in = sign_id_token(
@@ -57,6 +64,8 @@ async def issue_id_token(
         app_group_ids=app_group_ids,
         app_roles=app_roles,
         nonce=nonce,
+        at_hash=at_hash,
+        auth_time=auth_time,
         lifetime=lifetime,
     )
 
@@ -67,10 +76,19 @@ async def issue_id_token(
         org_id=org_id,
         token_type="id",
         scopes=scopes,
+        family_id=family_id,
         expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
     )
     db.add(token_record)
     await db.flush()
+
+    log_token_issued(
+        user_id=user_id,
+        token_type="id",
+        client_id=client_id,
+        jti=jti,
+        family_id=family_id,
+    )
 
     return token_str, jti, expires_in
 
@@ -95,6 +113,7 @@ async def issue_access_token(
     given_name: Optional[str] = None,
     family_name: Optional[str] = None,
     lifetime: Optional[int] = None,
+    family_id: Optional[UUID] = None,
 ) -> tuple[str, str, int]:
     """Issue an access token and record it in the tokens table."""
     token_str, jti, expires_in = sign_access_token(
@@ -131,10 +150,19 @@ async def issue_access_token(
         org_id=org_id,
         token_type="access",
         scopes=scopes,
+        family_id=family_id,
         expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
     )
     db.add(token_record)
     await db.flush()
+
+    log_token_issued(
+        user_id=token_record.user_id,
+        token_type="access",
+        client_id=client_id,
+        jti=jti,
+        family_id=family_id,
+    )
 
     return token_str, jti, expires_in
 
@@ -145,9 +173,10 @@ async def issue_refresh_token(
     org_id: UUID,
     client_id: str,
     scopes: list[str],
+    family_id: Optional[UUID] = None,
 ) -> str:
     """Issue an opaque refresh token (stored as jti) and record it.
-    
+
     Returns the refresh token string (which is the jti).
     """
     jti = str(uuid.uuid4())
@@ -159,10 +188,19 @@ async def issue_refresh_token(
         org_id=org_id,
         token_type="refresh",
         scopes=scopes,
-        expires_at=datetime.now(timezone.utc) + timedelta(days=30),  # 30-day refresh token
+        family_id=family_id,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=7),
     )
     db.add(token_record)
     await db.flush()
+
+    log_token_issued(
+        user_id=user_id,
+        token_type="refresh",
+        client_id=client_id,
+        jti=jti,
+        family_id=family_id,
+    )
 
     return jti
 
@@ -182,10 +220,13 @@ async def revoke_token(db: AsyncSession, jti: str, reason: str = "logout") -> bo
     token.revoked_at = datetime.now(timezone.utc)
     token.revoke_reason = reason
     await db.flush()
+    log_token_revoked(jti=jti, reason=reason, user_id=token.user_id)
     return True
 
 
-async def revoke_all_user_tokens(db: AsyncSession, user_id: UUID, reason: str = "session_revoked") -> int:
+async def revoke_all_user_tokens(
+    db: AsyncSession, user_id: UUID, reason: str = "session_revoked"
+) -> int:
     """Revoke all tokens for a given user. Returns count of revoked tokens."""
     now = datetime.now(timezone.utc)
     result = await db.execute(
@@ -197,7 +238,9 @@ async def revoke_all_user_tokens(db: AsyncSession, user_id: UUID, reason: str = 
     return result.rowcount
 
 
-async def revoke_all_client_tokens(db: AsyncSession, client_id: str, reason: str = "app_deleted") -> int:
+async def revoke_all_client_tokens(
+    db: AsyncSession, client_id: str, reason: str = "app_deleted"
+) -> int:
     """Revoke all tokens for a given client_id."""
     now = datetime.now(timezone.utc)
     result = await db.execute(
@@ -209,7 +252,9 @@ async def revoke_all_client_tokens(db: AsyncSession, client_id: str, reason: str
     return result.rowcount
 
 
-async def revoke_token_family(db: AsyncSession, user_id: UUID, client_id: str, reason: str = "reuse_detected") -> int:
+async def revoke_token_family(
+    db: AsyncSession, user_id: UUID, client_id: str, reason: str = "reuse_detected"
+) -> int:
     """Revoke entire token family (all tokens for user+client_id). Used for refresh token reuse detection."""
     now = datetime.now(timezone.utc)
     result = await db.execute(
@@ -218,7 +263,15 @@ async def revoke_token_family(db: AsyncSession, user_id: UUID, client_id: str, r
         .values(revoked=True, revoked_at=now, revoke_reason=reason)
     )
     await db.flush()
-    return result.rowcount
+    count = result.rowcount
+    if count:
+        log_token_family_revoked(
+            user_id=user_id,
+            client_id=client_id,
+            reason=reason,
+            count=count,
+        )
+    return count
 
 
 async def get_user_token_jtis(db: AsyncSession, user_id: UUID) -> list[str]:

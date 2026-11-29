@@ -34,10 +34,10 @@ export default function SearchResults() {
   const isOrgAdmin = hasRole(claims, 'org:admin');
   const canSearchOrganizations = isSuperAdmin;
   const canSearchMyApps = !isSuperAdmin && !isOrgAdmin;
-  const canReadUsers = hasPermission(claims, 'user:read');
-  const canReadApps = hasPermission(claims, 'app:read');
-  const canReadGroups = hasPermission(claims, 'group:read');
-  const canReadAudit = hasPermission(claims, 'audit:read');
+  const canReadUsers = hasPermission(claims, 'org.users.read');
+  const canReadApps = hasPermission(claims, 'org.apps.read');
+  const canReadGroups = hasPermission(claims, 'org.groups.read');
+  const canReadAudit = hasPermission(claims, 'org.audit.read');
 
   useEffect(() => {
     if (!query) {

@@ -11,6 +11,8 @@ from app.dependencies import get_db, require_permission
 from app.models.application import Application
 from app.models.organization import Organization
 from app.schemas.application import (
+    ApplicationAllowedPermissionsResponse,
+    ApplicationAllowedPermissionsUpdate,
     ApplicationCreate, ApplicationUpdate, ApplicationResponse,
     ApplicationCreateResponse, ApplicationListResponse, RotateSecretResponse,
     ApplicationGroupAssignRequest, ApplicationGroupListResponse,
@@ -21,15 +23,17 @@ from app.services.application_service import (
     update_application, rotate_secret, disable_application, enable_application, delete_application,
     list_application_groups, assign_groups_to_application, remove_group_from_application,
     list_application_role_mappings, create_application_role_mapping, delete_application_role_mapping,
+    list_application_allowed_permissions, set_application_allowed_permissions,
     list_group_users,
 )
 from app.services.token_service import revoke_all_client_tokens
 from app.services.audit_service import write_audit_event
 from app.services.group_service import get_group
 from app.services.notification_service import send_admin_activity_notification, send_notification_event
-from app.services.role_service import list_roles
+from app.services.role_service import get_role
 from app.services.organization_service import get_org_limits, is_org_limited
 from app.services.organization_service import validate_limited_org_app_policy
+from app.services.permission_service import has_permission
 
 router = APIRouter(prefix="/api/v1/organizations/{org_id}/applications", tags=["applications"])
 
@@ -45,7 +49,7 @@ async def _get_org_application_or_404(db: AsyncSession, org_id: UUID, app_id: UU
 async def create_app(
     org_id: UUID,
     body: ApplicationCreate,
-    current_user: dict = Depends(require_permission("app:create")),
+    current_user: dict = Depends(require_permission("org.apps.create")),
     db: AsyncSession = Depends(get_db),
 ):
     """Create an OAuth application. Returns client_secret ONCE for web/m2m types."""
@@ -118,7 +122,7 @@ async def list_apps(
     org_id: UUID,
     limit: int = Query(25, ge=1, le=100),
     cursor: Optional[str] = Query(None),
-    current_user: dict = Depends(require_permission("app:read")),
+    current_user: dict = Depends(require_permission("org.apps.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List all applications for an org."""
@@ -133,7 +137,7 @@ async def list_apps(
 async def get_app(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:read")),
+    current_user: dict = Depends(require_permission("org.apps.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Get application details (NEVER returns client_secret)."""
@@ -146,7 +150,7 @@ async def update_app(
     org_id: UUID,
     app_id: UUID,
     body: ApplicationUpdate,
-    current_user: dict = Depends(require_permission("app:update")),
+    current_user: dict = Depends(require_permission("org.apps.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Update application fields."""
@@ -174,6 +178,15 @@ async def update_app(
     )
     if not app:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Application not found"})
+    await write_audit_event(
+        db,
+        "app.updated",
+        "application",
+        str(app.id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"client_id": app.client_id, "name": app.name},
+    )
     await send_admin_activity_notification(
         db=db,
         org_id=org_id,
@@ -188,7 +201,7 @@ async def update_app(
 async def rotate_app_secret(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:update")),
+    current_user: dict = Depends(require_permission("org.apps.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Rotate client secret. Returns new secret ONCE."""
@@ -219,7 +232,7 @@ async def rotate_app_secret(
 async def disable_app(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:update")),
+    current_user: dict = Depends(require_permission("org.apps.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Disable an application."""
@@ -227,6 +240,15 @@ async def disable_app(
     app = await disable_application(db, app_id)
     if not app:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Application not found"})
+    await write_audit_event(
+        db,
+        "app.disabled",
+        "application",
+        str(app.id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"client_id": app.client_id, "name": app.name},
+    )
     await send_admin_activity_notification(
         db=db,
         org_id=org_id,
@@ -241,7 +263,7 @@ async def disable_app(
 async def enable_app(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:update")),
+    current_user: dict = Depends(require_permission("org.apps.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Re-enable a disabled application."""
@@ -249,6 +271,15 @@ async def enable_app(
     app = await enable_application(db, app_id)
     if not app:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Application not found"})
+    await write_audit_event(
+        db,
+        "app.enabled",
+        "application",
+        str(app.id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"client_id": app.client_id, "name": app.name},
+    )
     await send_admin_activity_notification(
         db=db,
         org_id=org_id,
@@ -263,7 +294,7 @@ async def enable_app(
 async def delete_app(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:delete")),
+    current_user: dict = Depends(require_permission("org.apps.delete")),
     db: AsyncSession = Depends(get_db),
 ):
     """Soft-delete application and revoke all its tokens."""
@@ -292,7 +323,7 @@ async def delete_app(
 async def list_application_groups_endpoint(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:read")),
+    current_user: dict = Depends(require_permission("org.apps.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List groups assigned to an application."""
@@ -308,7 +339,7 @@ async def assign_application_groups_endpoint(
     org_id: UUID,
     app_id: UUID,
     body: ApplicationGroupAssignRequest,
-    current_user: dict = Depends(require_permission("app:group:assign")),
+    current_user: dict = Depends(require_permission("org.apps.groups.assign")),
     db: AsyncSession = Depends(get_db),
 ):
     """Assign organization groups to an application."""
@@ -334,6 +365,15 @@ async def assign_application_groups_endpoint(
                 message=f"You now have access to {app.name} in your application directory.",
             )
     if assigned:
+        await write_audit_event(
+            db,
+            "app.groups.assigned",
+            "application",
+            str(app.id),
+            org_id=org_id,
+            actor_id=current_user["user_id"],
+            metadata={"client_id": app.client_id, "group_ids": [str(gid) for gid in assigned]},
+        )
         await send_admin_activity_notification(
             db=db,
             org_id=org_id,
@@ -349,7 +389,7 @@ async def remove_application_group_endpoint(
     org_id: UUID,
     app_id: UUID,
     group_id: UUID,
-    current_user: dict = Depends(require_permission("app:group:update")),
+    current_user: dict = Depends(require_permission("org.apps.groups.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Remove a group assignment from an application."""
@@ -358,6 +398,15 @@ async def remove_application_group_endpoint(
     if not success:
         raise HTTPException(404, detail={"error": "not_found", "error_description": "Group assignment not found"})
     app = await _get_org_application_or_404(db, org_id, app_id)
+    await write_audit_event(
+        db,
+        "app.groups.removed",
+        "application",
+        str(app.id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"client_id": app.client_id, "group_id": str(group_id)},
+    )
     await send_admin_activity_notification(
         db=db,
         org_id=org_id,
@@ -368,18 +417,106 @@ async def remove_application_group_endpoint(
     return {"message": "Group removed from application"}
 
 
+def _role_mapping_response(mapping) -> ApplicationRoleMappingResponse:
+    if mapping.source_group_id is not None:
+        source_type = "group"
+        source_name = mapping.source_group.name if mapping.source_group else None
+    else:
+        source_type = "role"
+        source_name = mapping.source_role.name if mapping.source_role else None
+    return ApplicationRoleMappingResponse(
+        id=mapping.id,
+        application_id=mapping.application_id,
+        source_type=source_type,
+        source_group_id=mapping.source_group_id,
+        source_role_id=mapping.source_role_id,
+        source_name=source_name,
+        app_role=mapping.app_role,
+        created_at=mapping.created_at,
+        updated_at=mapping.updated_at,
+    )
+
+
+@router.get("/{app_id}/allowed-permissions", response_model=ApplicationAllowedPermissionsResponse)
+async def get_application_allowed_permissions_endpoint(
+    org_id: UUID,
+    app_id: UUID,
+    current_user: dict = Depends(require_permission("org.apps.read")),
+    db: AsyncSession = Depends(get_db),
+):
+    """List concrete permissions this application is allowed to carry in issued tokens."""
+    await _get_org_application_or_404(db, org_id, app_id)
+    perms = await list_application_allowed_permissions(db, org_id, app_id)
+    return ApplicationAllowedPermissionsResponse(application_id=app_id, permissions=perms)
+
+
+@router.put("/{app_id}/allowed-permissions", response_model=ApplicationAllowedPermissionsResponse)
+async def set_application_allowed_permissions_endpoint(
+    org_id: UUID,
+    app_id: UUID,
+    body: ApplicationAllowedPermissionsUpdate,
+    current_user: dict = Depends(require_permission("org.apps.update")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Replace concrete permissions this application is allowed to carry in issued tokens."""
+    app = await _get_org_application_or_404(db, org_id, app_id)
+    if not current_user.get("is_super_admin"):
+        caller_perms = set(current_user.get("permissions") or [])
+        excess = sorted(
+            str(k).strip()
+            for k in (body.permissions or [])
+            if str(k).strip() and not has_permission(caller_perms, str(k).strip())
+        )
+        if excess:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "privilege_escalation_forbidden",
+                    "error_description": (
+                        f"Cannot allow permissions you do not hold: {', '.join(excess[:5])}"
+                    ),
+                },
+            )
+    prior_perms = await list_application_allowed_permissions(db, org_id, app_id)
+    try:
+        updated_perms = await set_application_allowed_permissions(
+            db, org_id, app_id, body.permissions
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            detail={"error": "invalid_permissions", "error_description": str(exc)},
+        )
+
+    await write_audit_event(
+        db,
+        "app.allowed_permissions.updated",
+        "application",
+        str(app_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={
+            "app_name": app.name,
+            "added": sorted(set(updated_perms) - set(prior_perms)),
+            "removed": sorted(set(prior_perms) - set(updated_perms)),
+            "permissions": updated_perms,
+        },
+    )
+    return ApplicationAllowedPermissionsResponse(application_id=app_id, permissions=updated_perms)
+
+
 @router.get("/{app_id}/role-mappings", response_model=ApplicationRoleMappingListResponse)
 async def list_application_role_mappings_endpoint(
     org_id: UUID,
     app_id: UUID,
-    current_user: dict = Depends(require_permission("app:read")),
+    current_user: dict = Depends(require_permission("org.apps.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List per-application source-to-role mappings."""
     await _get_org_application_or_404(db, org_id, app_id)
     mappings = await list_application_role_mappings(db, app_id)
     return ApplicationRoleMappingListResponse(
-        data=[ApplicationRoleMappingResponse.model_validate(mapping) for mapping in mappings]
+        data=[_role_mapping_response(mapping) for mapping in mappings]
     )
 
 
@@ -388,43 +525,42 @@ async def create_application_role_mapping_endpoint(
     org_id: UUID,
     app_id: UUID,
     body: ApplicationRoleMappingCreate,
-    current_user: dict = Depends(require_permission("app:update")),
+    current_user: dict = Depends(require_permission("org.apps.update")),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create one per-application source-to-role mapping."""
+    """Create one per-application source-to-role mapping backed by group or role UUID FK."""
     app = await _get_org_application_or_404(db, org_id, app_id)
 
-    source_value = body.source_value.strip().lower()
-    if body.source_type == "group":
+    if body.source_group_id is not None:
         assigned_groups = await list_application_groups(db, app.id)
-        assigned_group_names = {group.name.lower() for group in assigned_groups}
-        if source_value not in assigned_group_names:
+        assigned_group_ids = {group.id for group in assigned_groups}
+        if body.source_group_id not in assigned_group_ids:
             raise HTTPException(
                 400,
                 detail={
-                    "error": "invalid_source_value",
-                    "error_description": "For source_type=group, source_value must be an assigned application group name",
+                    "error": "invalid_source_group",
+                    "error_description": "source_group_id must reference a group assigned to this application",
                 },
             )
     else:
-        role_result = await list_roles(db, org_id, limit=200, cursor=None)
-        role_names = {role.name.lower() for role in role_result["data"]}
-        if source_value not in role_names:
+        role = await get_role(db, body.source_role_id, org_id=org_id)
+        if not role:
             raise HTTPException(
-                400,
+                404,
                 detail={
-                    "error": "invalid_source_value",
-                    "error_description": "For source_type=role, source_value must be an organization role name",
+                    "error": "not_found",
+                    "error_description": "source_role_id not found in this organization",
                 },
             )
 
     mapping = await create_application_role_mapping(
         db=db,
         app_id=app_id,
-        source_type=body.source_type,
-        source_value=body.source_value,
+        source_group_id=body.source_group_id,
+        source_role_id=body.source_role_id,
         app_role=body.app_role,
     )
+    resp = _role_mapping_response(mapping)
     await write_audit_event(
         db,
         "app.role_mapping.created",
@@ -434,8 +570,10 @@ async def create_application_role_mapping_endpoint(
         actor_id=current_user["user_id"],
         metadata={
             "mapping_id": str(mapping.id),
-            "source_type": mapping.source_type,
-            "source_value": mapping.source_value,
+            "source_type": resp.source_type,
+            "source_group_id": str(mapping.source_group_id) if mapping.source_group_id else None,
+            "source_role_id": str(mapping.source_role_id) if mapping.source_role_id else None,
+            "source_name": resp.source_name,
             "app_role": mapping.app_role,
         },
     )
@@ -444,9 +582,9 @@ async def create_application_role_mapping_endpoint(
         org_id=org_id,
         actor_user_id=current_user["user_id"],
         title="Application role mapping updated",
-        message=f"{current_user.get('email', 'An admin')} added role mapping '{mapping.source_type}:{mapping.source_value} -> {mapping.app_role}' for application '{app.name}'.",
+        message=f"{current_user.get('email', 'An admin')} added role mapping '{resp.source_type}:{resp.source_name} -> {mapping.app_role}' for application '{app.name}'.",
     )
-    return ApplicationRoleMappingResponse.model_validate(mapping)
+    return resp
 
 
 @router.delete("/{app_id}/role-mappings/{mapping_id}")
@@ -454,11 +592,11 @@ async def delete_application_role_mapping_endpoint(
     org_id: UUID,
     app_id: UUID,
     mapping_id: UUID,
-    current_user: dict = Depends(require_permission("app:update")),
+    current_user: dict = Depends(require_permission("org.apps.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Delete one per-application source-to-role mapping."""
-    await _get_org_application_or_404(db, org_id, app_id)
+    app = await _get_org_application_or_404(db, org_id, app_id)
     deleted = await delete_application_role_mapping(db, app_id, mapping_id)
     if not deleted:
         raise HTTPException(
@@ -474,7 +612,6 @@ async def delete_application_role_mapping_endpoint(
         actor_id=current_user["user_id"],
         metadata={"mapping_id": str(mapping_id)},
     )
-    app = await _get_org_application_or_404(db, org_id, app_id)
     await send_admin_activity_notification(
         db=db,
         org_id=org_id,

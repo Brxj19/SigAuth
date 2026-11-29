@@ -128,10 +128,10 @@ export default function UserDetail() {
   const targetIsProtected = !!user.is_super_admin || (user.roles || []).includes('org:admin');
   const isSelf = claims?.sub === user.id;
   const allowSensitiveActions = !targetIsProtected || actorCanManageProtectedUsers;
-  const canUpdateUsers = hasPermission(claims, 'user:update');
-  const canResetPasswords = hasPermission(claims, 'user:reset_password');
-  const canDeleteUsers = hasPermission(claims, 'user:delete');
-  const canReadUsers = hasPermission(claims, 'user:read');
+  const canUpdateUsers = hasPermission(claims, 'org.users.update');
+  const canResetPasswords = hasPermission(claims, 'org.users.reset_password');
+  const canDeleteUsers = hasPermission(claims, 'org.users.delete');
+  const canReadUsers = hasPermission(claims, 'org.users.read');
   const canRevokeSessions = canUpdateUsers && allowSensitiveActions && !isSelf;
   const canSuspendUser = canUpdateUsers && allowSensitiveActions && !isSelf && user.status === 'active';
   const canUnlockUser = canUpdateUsers && allowSensitiveActions && !isSelf && (user.status === 'locked' || user.status === 'suspended');

@@ -1,5 +1,6 @@
 """JWT utilities: RS256 signing, verification, and JWKS building."""
 
+import base64
 import hashlib
 import os
 import uuid
@@ -8,7 +9,7 @@ from typing import Any, Optional
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import jwt, JWTError
+from jose import JWTError, jwt
 
 from app.config import settings
 
@@ -41,6 +42,10 @@ def _ensure_keys_exist() -> None:
 
         with open(priv_path, "wb") as f:
             f.write(private_pem)
+        try:
+            os.chmod(priv_path, 0o600)
+        except OSError:
+            pass
         with open(pub_path, "wb") as f:
             f.write(public_pem)
 
@@ -58,6 +63,7 @@ def _load_keys() -> None:
 
     # kid = first 16 hex chars of SHA256 fingerprint of DER-encoded public key
     from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
     pub_key = load_pem_public_key(_public_key.encode())
     der_bytes = pub_key.public_bytes(
         encoding=serialization.Encoding.DER,
@@ -87,6 +93,13 @@ def get_kid() -> str:
     return _kid
 
 
+def compute_at_hash(access_token: str) -> str:
+    """Compute at_hash per OIDC Core 3.1.3.6: base64url(left-half(SHA-256(access_token)))."""
+    digest = hashlib.sha256(access_token.encode("ascii")).digest()
+    left_half = digest[: len(digest) // 2]
+    return base64.urlsafe_b64encode(left_half).rstrip(b"=").decode("ascii")
+
+
 def build_audience_claims(
     *,
     client_id: str,
@@ -112,7 +125,7 @@ def build_audience_claims(
 
     return {
         "roles": roles,
-        "permissions": [],
+        "permissions": permissions,
         "groups": [],
         "group_ids": [],
         "app_groups": app_groups,
@@ -139,6 +152,8 @@ def sign_id_token(
     app_group_ids: list[str],
     app_roles: list[str],
     nonce: Optional[str] = None,
+    at_hash: Optional[str] = None,
+    auth_time: Optional[int] = None,
     lifetime: Optional[int] = None,
     jti: Optional[str] = None,
 ) -> tuple[str, str, int]:
@@ -178,8 +193,12 @@ def sign_id_token(
         **audience_claims,
     }
 
-    if nonce:
+    if nonce is not None:
         payload["nonce"] = nonce
+    if at_hash is not None:
+        payload["at_hash"] = at_hash
+    if auth_time is not None:
+        payload["auth_time"] = auth_time
 
     headers = {
         "alg": "RS256",
@@ -289,8 +308,9 @@ def verify_token(token: str) -> dict[str, Any]:
 
 def build_jwks() -> dict:
     """Build JWKS response from public key(s)."""
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
     import base64
+
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
     keys = []
 

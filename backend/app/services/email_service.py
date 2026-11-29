@@ -39,12 +39,23 @@ async def send_verification_email(
     await process_email_queue(db, limit=10)
 
 
+async def flush_email_queue_background(limit: int = 10) -> None:
+    """Process queued emails asynchronously in a fresh DB session (avoids SMTP timing leaks)."""
+    from app.database import async_session_factory
+
+    async with async_session_factory() as session:
+        await process_email_queue(session, limit=limit)
+        await session.commit()
+
+
 async def send_verification_code_email(
     db: AsyncSession,
     email: str,
     verification_code: str,
     org_id: Optional[UUID] = None,
     user_id: Optional[UUID] = None,
+    *,
+    deliver_immediately: bool = True,
 ) -> None:
     """Queue/send a 6-digit email verification code."""
     html_body = verification_code_email_html(
@@ -61,7 +72,8 @@ async def send_verification_code_email(
         org_id=org_id,
         user_id=user_id,
     )
-    await process_email_queue(db, limit=10)
+    if deliver_immediately:
+        await process_email_queue(db, limit=10)
 
 
 async def send_password_reset_email(
@@ -70,6 +82,8 @@ async def send_password_reset_email(
     reset_token: str,
     org_id: Optional[UUID] = None,
     user_id: Optional[UUID] = None,
+    *,
+    deliver_immediately: bool = True,
 ) -> None:
     """Queue/send password reset link to user."""
     reset_url = f"{settings.ADMIN_CONSOLE_URL}/password-reset/confirm?token={reset_token}"
@@ -84,7 +98,8 @@ async def send_password_reset_email(
         org_id=org_id,
         user_id=user_id,
     )
-    await process_email_queue(db, limit=10)
+    if deliver_immediately:
+        await process_email_queue(db, limit=10)
 
 
 async def send_invitation_email(

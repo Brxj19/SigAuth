@@ -1,30 +1,52 @@
 """Alembic environment configuration for async migrations."""
 
 import asyncio
-import sys
 import os
+import sys
 from logging.config import fileConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from alembic import context
 from app.config import settings
 from app.database import Base
 
 # Import all models so they register with Base.metadata
-from app.models.organization import Organization
-from app.models.user import User
-from app.models.application import Application
-from app.models.role import Role
-from app.models.group import Group, GroupMember, GroupRole
-from app.models.token import Token
-from app.models.authorization_code import AuthorizationCode
-from app.models.audit_log import AuditLog
-from app.models.password_reset import PasswordResetToken
-from app.models.notification import Notification
-from app.models.notification_preference import NotificationPreference
+from app.models import (  # noqa: F401
+    AppAllowedPermission,
+    Application,
+    ApplicationGroupAssignment,
+    ApplicationRoleMapping,
+    AuditLog,
+    AuthorizationCode,
+    EmailDelivery,
+    Group,
+    GroupMember,
+    GroupRole,
+    IdentityProvider,
+    Notification,
+    NotificationPreference,
+    Organization,
+    OrgSecurityPolicy,
+    PasswordResetToken,
+    Payment,
+    Permission,
+    Plan,
+    Role,
+    RoleInheritance,
+    RolePermission,
+    SigningKey,
+    Subscription,
+    Token,
+    User,
+    UserConsent,
+    UserIdentity,
+    UserMfaMethod,
+    Webhook,
+    WebhookDelivery,
+)
 
 config = context.config
 if config.config_file_name is not None:

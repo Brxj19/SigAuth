@@ -180,4 +180,7 @@ async def _send_smtp(to: str, subject: str, html_body: str) -> tuple[bool, Optio
         )
         return True, None
     except Exception as exc:
-        return False, str(exc)
+        import logging
+
+        logging.getLogger(__name__).warning("SMTP delivery failed (%s)", type(exc).__name__)
+        return False, f"SMTP delivery failed ({type(exc).__name__})"

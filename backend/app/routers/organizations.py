@@ -1,65 +1,86 @@
 """Organizations router: full org CRUD + suspend/activate."""
 
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
-from datetime import datetime, timezone, timedelta
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.dependencies import get_db, get_redis, require_any_permission, require_permission, require_super_admin
 from app.models.organization import Organization
 from app.models.password_reset import PasswordResetToken
-
-from app.dependencies import get_db, get_redis, require_super_admin, require_permission
+from app.models.user import User
 from app.schemas.organization import (
-    OrganizationCreate, OrganizationUpdate, OrganizationResponse, OrganizationListResponse,
-    OrganizationCreateResponse, BootstrapAdminResponse,
-    UpgradeRequestCreate, OrganizationSetLimitedRequest, PlanStatusResponse, PendingUpgradeRequestListResponse, PendingUpgradeRequestItem,
-    BillingCheckoutCreate, BillingCheckoutComplete, BillingCheckoutSessionResponse,
+    BillingCheckoutComplete,
+    BillingCheckoutCreate,
+    BillingCheckoutSessionResponse,
+    BootstrapAdminResponse,
+    OrganizationCreate,
+    OrganizationCreateResponse,
+    OrganizationListResponse,
+    OrganizationResponse,
+    OrganizationSetLimitedRequest,
+    OrganizationUpdate,
+    PendingUpgradeRequestItem,
+    PendingUpgradeRequestListResponse,
+    PlanStatusResponse,
+    UpgradeRequestCreate,
+)
+from app.services.audit_service import write_audit_event
+from app.services.billing_service import (
+    PAID_PLAN_CODES as BILLING_PAID_PLAN_CODES,
 )
 from app.services.billing_service import (
     build_plan_status_payload,
     complete_demo_checkout,
     complete_razorpay_checkout,
     get_billing_provider_info,
-    mark_cancel_at_period_end,
+    get_org_subscription,
+    set_cancel_at_period_end,
     start_demo_checkout,
     start_razorpay_checkout,
 )
-from app.services.organization_service import (
-    create_organization_with_admin, get_organization, list_organizations,
-    update_organization, suspend_organization, activate_organization, soft_delete_organization,
-    set_organization_access_tier, get_org_access_tier, get_org_limits, slugify_org_name, resolve_available_org_slug,
-)
-from app.services.user_service import soft_delete_user
-from app.services.token_service import revoke_all_user_tokens, get_user_token_jtis
 from app.services.browser_session_service import revoke_all_browser_sessions_for_user
-from app.services.session_service import revoke_provider_session
-from app.models.user import User
-import redis.asyncio as aioredis
-from app.services.audit_service import write_audit_event
-from app.services.notification_service import send_admin_activity_notification, send_notification_event, send_org_admin_notification
 from app.services.email_service import send_invitation_email
+from app.services.notification_service import (
+    send_admin_activity_notification,
+    send_notification_event,
+    send_org_admin_notification,
+)
+from app.services.organization_service import (
+    activate_organization,
+    create_organization_with_admin,
+    get_org_access_tier,
+    get_organization,
+    list_organizations,
+    resolve_available_org_slug,
+    set_organization_access_tier,
+    slugify_org_name,
+    soft_delete_organization,
+    suspend_organization,
+    update_organization,
+)
+from app.services.session_service import revoke_provider_session
+from app.services.token_service import get_user_token_jtis, revoke_all_user_tokens
+from app.services.user_service import soft_delete_user
 from app.utils.crypto_utils import generate_reset_token
-from app.config import settings
 
 router = APIRouter(prefix="/api/v1/admin/organizations", tags=["organizations"])
 org_router = APIRouter(prefix="/api/v1/organizations/{org_id}", tags=["organizations"])
 
 
-def _is_paid_self_serve_organization(org: Organization) -> bool:
-    settings = org.settings if isinstance(org.settings, dict) else {}
-    if str(settings.get("signup_origin") or "") != "self_serve":
+async def _is_paid_self_serve_organization(db: AsyncSession, org: Organization) -> bool:
+    org_settings = org.settings if isinstance(org.settings, dict) else {}
+    if str(org_settings.get("signup_origin") or "") != "self_serve":
         return False
-
-    billing = settings.get("billing") if isinstance(settings.get("billing"), dict) else {}
-    current_plan_code = str(billing.get("current_plan_code") or "").strip().lower()
-    if current_plan_code in {"go", "plus", "pro"}:
-        return True
-
-    subscription = billing.get("subscription") if isinstance(billing.get("subscription"), dict) else {}
-    subscription_plan_code = str(subscription.get("plan_code") or "").strip().lower()
-    return subscription_plan_code in {"go", "plus", "pro"}
+    sub = await get_org_subscription(db, org.id)
+    if not sub or not sub.plan:
+        return False
+    return sub.plan.name in BILLING_PAID_PLAN_CODES
 
 
 def _close_upgrade_request(
@@ -97,7 +118,10 @@ def _require_org_admin(current_user: dict) -> None:
     if "org:admin" not in normalized_roles:
         raise HTTPException(
             status_code=403,
-            detail={"error": "org_admin_required", "error_description": "Only organization admins can manage billing for this organization."},
+            detail={
+                "error": "org_admin_required",
+                "error_description": "Only organization admins can manage billing for this organization.",
+            },
         )
 
 
@@ -134,7 +158,8 @@ async def create_org(
         token=setup_token,
         user_id=bootstrap_admin.id,
         purpose="onboarding",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=settings.PASSWORD_SETUP_TOKEN_TTL_HOURS),
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(hours=settings.PASSWORD_SETUP_TOKEN_TTL_HOURS),
     )
     db.add(token_record)
     await db.flush()
@@ -148,15 +173,19 @@ async def create_org(
     )
 
     await write_audit_event(
-        db, "org.created", "organization", str(org.id),
-        org_id=org.id, actor_id=current_user["user_id"],
+        db,
+        "org.created",
+        "organization",
+        str(org.id),
+        org_id=org.id,
+        actor_id=current_user["user_id"],
         metadata={
             "name": org.name,
             "slug": org.slug,
             "bootstrap_admin_email": bootstrap_admin.email,
             "bootstrap_admin_id": str(bootstrap_admin.id),
             "bootstrap_admin_invitation_expires_at": token_record.expires_at.isoformat(),
-        }
+        },
     )
 
     return OrganizationCreateResponse(
@@ -217,7 +246,9 @@ async def list_pending_upgrade_requests(
                 payload=request.get("payload") if isinstance(request.get("payload"), dict) else {},
             )
         )
-    items.sort(key=lambda row: row.submitted_at or datetime.fromtimestamp(0, tz=timezone.utc), reverse=True)
+    items.sort(
+        key=lambda row: row.submitted_at or datetime.fromtimestamp(0, tz=timezone.utc), reverse=True
+    )
     return PendingUpgradeRequestListResponse(data=items)
 
 
@@ -230,7 +261,9 @@ async def get_org(
     """Get organization details."""
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
     return OrganizationResponse.model_validate(org)
 
 
@@ -244,7 +277,9 @@ async def update_org(
     """Update organization display_name and/or settings."""
     org = await update_organization(db, org_id, body.display_name, body.settings)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
     return OrganizationResponse.model_validate(org)
 
 
@@ -257,12 +292,18 @@ async def suspend_org(
     """Suspend an organization."""
     org = await suspend_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     await write_audit_event(
-        db, "org.suspended", "organization", str(org.id),
-        org_id=org.id, actor_id=current_user["user_id"],
-        metadata={"org_name": org.name}
+        db,
+        "org.suspended",
+        "organization",
+        str(org.id),
+        org_id=org.id,
+        actor_id=current_user["user_id"],
+        metadata={"org_name": org.name},
     )
 
     return OrganizationResponse.model_validate(org)
@@ -277,7 +318,9 @@ async def activate_org(
     """Activate an organization."""
     org = await activate_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
     return OrganizationResponse.model_validate(org)
 
 
@@ -298,12 +341,16 @@ async def delete_org(
         await revoke_all_user_tokens(db, user.id, reason="organization_deleted")
         await revoke_all_browser_sessions_for_user(redis, str(user.id))
         for jti in jtis:
-            await revoke_provider_session(db=db, redis=redis, jti=jti, reason="organization_deleted")
+            await revoke_provider_session(
+                db=db, redis=redis, jti=jti, reason="organization_deleted"
+            )
         await soft_delete_user(db, user.id)
 
     org = await soft_delete_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
     return {"message": "Organization deleted"}
 
 
@@ -320,7 +367,9 @@ async def verify_organization_enterprise(
         raise HTTPException(400, detail={"error": "invalid_request", "error_description": str(exc)})
 
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     settings = dict(org.settings or {})
     existing_request = settings.get("upgrade_request")
@@ -353,7 +402,11 @@ async def verify_organization_enterprise(
             str(org.id),
             org_id=org.id,
             actor_id=current_user["user_id"],
-            metadata={"org_name": org.name, "access_tier": "verified_enterprise", "approval_source": "verify_enterprise"},
+            metadata={
+                "org_name": org.name,
+                "access_tier": "verified_enterprise",
+                "approval_source": "verify_enterprise",
+            },
         )
         await send_org_admin_notification(
             db=db,
@@ -377,7 +430,9 @@ async def approve_upgrade_request(
     except ValueError as exc:
         raise HTTPException(400, detail={"error": "invalid_request", "error_description": str(exc)})
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     settings = dict(org.settings or {})
     existing_request = settings.get("upgrade_request")
@@ -422,14 +477,19 @@ async def reject_upgrade_request(
     """Reject a pending upgrade request and close it so the org must reapply."""
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     settings = dict(org.settings or {})
     existing_request = settings.get("upgrade_request")
     if not isinstance(existing_request, dict) or str(existing_request.get("status")) != "submitted":
         raise HTTPException(
             400,
-            detail={"error": "no_pending_request", "error_description": "There is no pending upgrade request to reject."},
+            detail={
+                "error": "no_pending_request",
+                "error_description": "There is no pending upgrade request to reject.",
+            },
         )
 
     settings = _close_upgrade_request(
@@ -471,9 +531,11 @@ async def set_organization_limited(
     """Set an organization back to limited self-serve mode."""
     existing_org = await get_organization(db, org_id)
     if not existing_org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
-    if _is_paid_self_serve_organization(existing_org):
+    if await _is_paid_self_serve_organization(db, existing_org):
         raise HTTPException(
             403,
             detail={
@@ -509,53 +571,55 @@ async def set_organization_limited(
 @org_router.get("/plan-status", response_model=PlanStatusResponse)
 async def get_plan_status(
     org_id: UUID,
-    current_user: dict = Depends(require_permission("org:read")),
+    current_user: dict = Depends(require_any_permission("org.read", "org.billing.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Return current organization tier and upgrade request status for in-app display."""
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
-    return PlanStatusResponse(**build_plan_status_payload(org))
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
+    return PlanStatusResponse(**await build_plan_status_payload(db, org))
 
 
 @org_router.post("/billing/checkout-session", response_model=BillingCheckoutSessionResponse)
 async def create_billing_checkout_session(
     org_id: UUID,
     body: BillingCheckoutCreate,
-    current_user: dict = Depends(require_permission("org:read")),
+    current_user: dict = Depends(require_permission("org.billing.manage")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Start a paid plan checkout session for an organization admin."""
-    _require_org_admin(current_user)
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     provider = str(get_billing_provider_info()["provider"]).strip().lower()
-    if provider == "razorpay":
-        try:
-            next_settings, checkout = await start_razorpay_checkout(
-                org.settings,
-                org=org,
+    try:
+        if provider == "razorpay":
+            checkout = await start_razorpay_checkout(
+                db,
+                redis,
+                org,
                 plan_code=body.plan_code,
                 payment_method=body.payment_method,
                 actor_email=str(current_user.get("email") or ""),
             )
-        except ValueError as exc:
-            raise HTTPException(400, detail={"error": "checkout_failed", "error_description": str(exc)})
-    else:
-        try:
-            next_settings, checkout = start_demo_checkout(
-                org.settings,
+        else:
+            checkout = await start_demo_checkout(
+                db,
+                redis,
+                org,
                 plan_code=body.plan_code,
                 payment_method=body.payment_method,
             )
-        except ValueError as exc:
-            raise HTTPException(400, detail={"error": "checkout_failed", "error_description": str(exc)})
+    except ValueError as exc:
+        raise HTTPException(400, detail={"error": "checkout_failed", "error_description": str(exc)})
 
-    org.settings = next_settings
-    org.updated_at = datetime.now(timezone.utc)
     await write_audit_event(
         db,
         "org.billing.checkout.started",
@@ -563,7 +627,11 @@ async def create_billing_checkout_session(
         str(org.id),
         org_id=org.id,
         actor_id=current_user["user_id"],
-        metadata={"org_name": org.name, "plan_code": body.plan_code, "provider": checkout.get("provider")},
+        metadata={
+            "org_name": org.name,
+            "plan_code": body.plan_code,
+            "provider": checkout.get("provider"),
+        },
     )
     await send_admin_activity_notification(
         db=db,
@@ -575,7 +643,7 @@ async def create_billing_checkout_session(
     )
     return BillingCheckoutSessionResponse(
         checkout=checkout,
-        plan_status=PlanStatusResponse(**build_plan_status_payload(org)),
+        plan_status=PlanStatusResponse(**await build_plan_status_payload(db, org)),
     )
 
 
@@ -583,20 +651,24 @@ async def create_billing_checkout_session(
 async def complete_billing_checkout(
     org_id: UUID,
     body: BillingCheckoutComplete,
-    current_user: dict = Depends(require_permission("org:read")),
+    current_user: dict = Depends(require_permission("org.billing.manage")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Finalize a billing checkout and activate the paid organization plan."""
-    _require_org_admin(current_user)
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     provider = str(body.provider or "").strip().lower()
     try:
         if provider == "razorpay":
-            next_settings = complete_razorpay_checkout(
-                org.settings,
+            await complete_razorpay_checkout(
+                db,
+                redis,
+                org,
                 session_id=body.session_id,
                 razorpay_order_id=str(body.razorpay_order_id or ""),
                 razorpay_payment_id=str(body.razorpay_payment_id or ""),
@@ -604,17 +676,19 @@ async def complete_billing_checkout(
                 payment_method=body.payment_method,
             )
         else:
-            next_settings = complete_demo_checkout(
-                org.settings,
+            await complete_demo_checkout(
+                db,
+                redis,
+                org,
                 session_id=body.session_id,
                 payment_method=body.payment_method,
             )
     except ValueError as exc:
-        raise HTTPException(400, detail={"error": "payment_verification_failed", "error_description": str(exc)})
+        raise HTTPException(
+            400, detail={"error": "payment_verification_failed", "error_description": str(exc)}
+        )
 
-    org.settings = next_settings
-    org.updated_at = datetime.now(timezone.utc)
-    plan_status = build_plan_status_payload(org)
+    plan_status = await build_plan_status_payload(db, org)
     await write_audit_event(
         db,
         "org.billing.checkout.completed",
@@ -649,19 +723,21 @@ async def complete_billing_checkout(
 @org_router.post("/billing/cancel-at-period-end", response_model=PlanStatusResponse)
 async def cancel_subscription_at_period_end(
     org_id: UUID,
-    current_user: dict = Depends(require_permission("org:read")),
+    current_user: dict = Depends(require_permission("org.billing.manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """Mark the current paid subscription to end after the current billing cycle."""
-    _require_org_admin(current_user)
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
     try:
-        org.settings = mark_cancel_at_period_end(org.settings, cancel=True)
+        await set_cancel_at_period_end(db, org.id, cancel=True)
     except ValueError as exc:
-        raise HTTPException(400, detail={"error": "subscription_not_active", "error_description": str(exc)})
-    org.updated_at = datetime.now(timezone.utc)
+        raise HTTPException(
+            400, detail={"error": "subscription_not_active", "error_description": str(exc)}
+        )
     await write_audit_event(
         db,
         "org.subscription.cancel_at_period_end",
@@ -686,25 +762,27 @@ async def cancel_subscription_at_period_end(
         title="Subscription will end at period close",
         message="Your subscription is now set to cancel at the end of the current billing cycle.",
     )
-    return PlanStatusResponse(**build_plan_status_payload(org))
+    return PlanStatusResponse(**await build_plan_status_payload(db, org))
 
 
 @org_router.post("/billing/resume", response_model=PlanStatusResponse)
 async def resume_subscription(
     org_id: UUID,
-    current_user: dict = Depends(require_permission("org:read")),
+    current_user: dict = Depends(require_permission("org.billing.manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """Resume the current subscription and clear cancel-at-period-end."""
-    _require_org_admin(current_user)
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
     try:
-        org.settings = mark_cancel_at_period_end(org.settings, cancel=False)
+        await set_cancel_at_period_end(db, org.id, cancel=False)
     except ValueError as exc:
-        raise HTTPException(400, detail={"error": "subscription_not_active", "error_description": str(exc)})
-    org.updated_at = datetime.now(timezone.utc)
+        raise HTTPException(
+            400, detail={"error": "subscription_not_active", "error_description": str(exc)}
+        )
     await write_audit_event(
         db,
         "org.subscription.resumed",
@@ -722,40 +800,40 @@ async def resume_subscription(
         message=f"{current_user.get('email', 'An admin')} resumed the organization's subscription renewal.",
         event_key="org.subscription.resumed",
     )
-    return PlanStatusResponse(**build_plan_status_payload(org))
+    return PlanStatusResponse(**await build_plan_status_payload(db, org))
 
 
 @org_router.post("/upgrade-request", response_model=PlanStatusResponse)
 async def submit_upgrade_request(
     org_id: UUID,
     body: UpgradeRequestCreate,
-    current_user: dict = Depends(require_permission("org:read")),
+    current_user: dict = Depends(require_permission("org.billing.manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """Submit a free-tier upgrade request form for super-admin verification."""
-    if not current_user.get("is_super_admin"):
-        normalized_roles = {str(role).lower() for role in (current_user.get("roles") or [])}
-        if "org:admin" not in normalized_roles:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": "org_admin_required", "error_description": "Only organization admins can submit upgrade requests."},
-            )
-
     if not body.agree_to_terms:
         raise HTTPException(
             status_code=400,
-            detail={"error": "terms_required", "error_description": "Please confirm the declaration to submit the request."},
+            detail={
+                "error": "terms_required",
+                "error_description": "Please confirm the declaration to submit the request.",
+            },
         )
 
     org = await get_organization(db, org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     settings = dict(org.settings or {})
     if get_org_access_tier(settings) == "verified_enterprise":
         raise HTTPException(
             status_code=400,
-            detail={"error": "already_verified", "error_description": "Organization already has verified enterprise access."},
+            detail={
+                "error": "already_verified",
+                "error_description": "Organization already has verified enterprise access.",
+            },
         )
 
     settings["verification_status"] = "pending_review"
@@ -798,4 +876,4 @@ async def submit_upgrade_request(
         event_key="org.upgrade_request.submitted",
     )
 
-    return PlanStatusResponse(**build_plan_status_payload(org))
+    return PlanStatusResponse(**await build_plan_status_payload(db, org))

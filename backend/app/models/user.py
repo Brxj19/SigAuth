@@ -1,8 +1,9 @@
-"""User model."""
+"""User model — matches specs/architecture/data-model.md §3."""
 
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, Text, DateTime, Boolean, ForeignKey
+
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -15,7 +16,7 @@ class User(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     org_id = Column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=False)
     email = Column(Text, nullable=False)
-    password_hash = Column(Text, nullable=False)
+    password_hash = Column(Text, nullable=True)  # nullable for passwordless flows
     first_name = Column(Text, nullable=True)
     last_name = Column(Text, nullable=True)
     profile_image_url = Column(Text, nullable=True)
@@ -28,18 +29,24 @@ class User(Base):
     password_expires_at = Column(DateTime(timezone=True), nullable=True)
     invited_at = Column(DateTime(timezone=True), nullable=True)
     invitation_expires_at = Column(DateTime(timezone=True), nullable=True)
-    mfa_enabled = Column(Boolean, nullable=False, default=False)
-    mfa_secret = Column(Text, nullable=True)
-    mfa_recovery_codes = Column(Text, nullable=True)
-    mfa_recovery_codes_generated_at = Column(DateTime(timezone=True), nullable=True)
+    mfa_enabled = Column(
+        Boolean, nullable=False, default=False
+    )  # denormalized flag; details in user_mfa_methods
     last_login_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
     deleted_at = Column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (
-        {"schema": None},
-    )
+    __table_args__ = ({"schema": None},)
 
     # Unique constraint on (org_id, email) added via migration
 
@@ -47,3 +54,21 @@ class User(Base):
     organization = relationship("Organization", back_populates="users")
     group_memberships = relationship("GroupMember", back_populates="user", lazy="selectin")
     tokens = relationship("Token", back_populates="user", lazy="selectin")
+    consents = relationship(
+        "UserConsent",
+        back_populates="user",
+        lazy="noload",
+        cascade="all, delete-orphan",
+    )
+    mfa_methods = relationship(
+        "UserMfaMethod",
+        back_populates="user",
+        lazy="noload",
+        cascade="all, delete-orphan",
+    )
+    identities = relationship(
+        "UserIdentity",
+        back_populates="user",
+        lazy="noload",
+        cascade="all, delete-orphan",
+    )

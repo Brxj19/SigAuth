@@ -6,9 +6,25 @@ export function getRoles(claims) {
   return claims?.roles || [];
 }
 
+export function matchesPermission(grantedList, required) {
+  if (!required || !Array.isArray(grantedList) || grantedList.length === 0) {
+    return false;
+  }
+  if (grantedList.includes('*') || grantedList.includes(required)) {
+    return true;
+  }
+  const parts = required.split('.');
+  for (let i = parts.length - 1; i > 0; i -= 1) {
+    if (grantedList.includes(`${parts.slice(0, i).join('.')}.*`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function hasPermission(claims, permission) {
   const permissions = getPermissions(claims);
-  return permissions.includes('*') || permissions.includes(permission);
+  return matchesPermission(permissions, permission);
 }
 
 export function hasAnyPermission(claims, requiredPermissions = []) {

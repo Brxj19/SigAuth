@@ -1,0 +1,21 @@
+{% extends "auth/base.html" %}
+
+{% block title %}{{ t.redirecting_to }} {{ client_name }}{% endblock %}
+{% block head_extra %}<meta http-equiv="refresh" content="1;url={{ redirect_url }}">{% endblock %}
+
+{% block body %}
+<main class="transition-shell" role="main" id="main-content">
+    <div class="transition-logo">
+        <img src="{{ product_logo_url }}" alt="{{ product_name }} logo" />
+    </div>
+    <h1>{{ t.auth_success }}</h1>
+    <p>{{ t.transition_message|format_html(product_name=product_name, client_name=client_name) }}</p>
+    <div class="transition-motion" aria-hidden="true">
+        <div class="spinner-ring" role="presentation"></div>
+    </div>
+    <p class="transition-note">{{ t.redirect_note }}</p>
+    <div style="margin-top:18px">
+        <a href="{{ redirect_url }}" class="cta-link">{{ t.continue_to }} {{ client_name }}</a>
+    </div>
+</main>
+{% endblock %}

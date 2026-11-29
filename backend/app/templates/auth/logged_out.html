@@ -1,0 +1,20 @@
+{% extends "auth/base.html" %}
+
+{% block title %}{{ t.signed_out }}{% endblock %}
+{% block head_extra %}{% if redirect_url %}<meta http-equiv="refresh" content="1;url={{ redirect_url }}">{% endif %}{% endblock %}
+
+{% block body %}
+<main class="transition-shell" role="main" id="main-content">
+    <div class="transition-logo">
+        <img src="{{ product_logo_url }}" alt="{{ product_name }} logo" />
+    </div>
+    <h1>{{ t.signed_out_heading }}</h1>
+    <p>{{ t.signed_out_message|format_html(product_name=product_name) }}</p>
+    {% if redirect_url %}
+    <p class="transition-note">{{ t.close_or_continue|format_html(client_name=client_name) }}</p>
+    <div style="margin-top:18px">
+        <a href="{{ redirect_url }}" class="cta-link">{{ t.continue_to }} {{ client_name }}</a>
+    </div>
+    {% endif %}
+</main>
+{% endblock %}

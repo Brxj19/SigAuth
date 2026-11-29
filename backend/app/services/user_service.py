@@ -6,14 +6,16 @@ from urllib.parse import quote
 from typing import Any, Optional
 from uuid import UUID
 
-from sqlalchemy import select, func, and_, or_
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.models.user import User
-from app.models.group import GroupMember, Group, GroupRole
-from app.models.role import Role
-from app.utils.crypto_utils import hash_password, validate_password_policy
+from app.models.group import GroupMember, Group
+from app.utils.crypto_utils import (
+    hash_password,
+    validate_password_policy,
+    validate_password_policy_async,
+)
 from app.utils.pagination import encode_cursor, decode_cursor, build_pagination_response
 from app.config import settings
 
@@ -33,13 +35,19 @@ async def create_user(
     last_name: Optional[str] = None,
 ) -> User:
     """Create a user with bcrypt hashed password (cost >= 12).
-    
+
     Validates password policy before creation.
     """
-    password_to_store = password or generate_temporary_password()
-    valid, error = validate_password_policy(password_to_store)
-    if not valid:
-        raise ValueError(error)
+    if password:
+        valid, error = await validate_password_policy_async(db, password, org_id=org_id)
+        if not valid:
+            raise ValueError(error)
+        password_to_store = password
+    else:
+        password_to_store = generate_temporary_password()
+        valid, error = validate_password_policy(password_to_store)
+        if not valid:
+            raise ValueError(error)
 
     user = User(
         org_id=org_id,
@@ -50,7 +58,8 @@ async def create_user(
         email_verified=False,
         must_change_password=True,
         invited_at=datetime.now(timezone.utc),
-        invitation_expires_at=datetime.now(timezone.utc) + timedelta(hours=settings.INVITATION_LINK_TTL_HOURS),
+        invitation_expires_at=datetime.now(timezone.utc)
+        + timedelta(hours=settings.INVITATION_LINK_TTL_HOURS),
     )
     db.add(user)
     await db.flush()
@@ -64,13 +73,13 @@ def generate_temporary_password() -> str:
 
 async def get_user(db: AsyncSession, user_id: UUID) -> Optional[User]:
     """Get a user by ID."""
-    result = await db.execute(
-        select(User).where(User.id == user_id, User.deleted_at.is_(None))
-    )
+    result = await db.execute(select(User).where(User.id == user_id, User.deleted_at.is_(None)))
     return result.scalar_one_or_none()
 
 
-async def get_user_by_email(db: AsyncSession, email: str, org_id: Optional[UUID] = None) -> Optional[User]:
+async def get_user_by_email(
+    db: AsyncSession, email: str, org_id: Optional[UUID] = None
+) -> Optional[User]:
     """Get a user by email, optionally scoped to an org."""
     query = select(User).where(User.email == email, User.deleted_at.is_(None))
     if org_id:
@@ -145,6 +154,7 @@ async def list_users(
         cursor_data = decode_cursor(cursor)
         if cursor_data:
             from datetime import datetime as dt
+
             cursor_created = dt.fromisoformat(cursor_data["created_at"])
             if sort_dir == "desc":
                 query = query.where(User.created_at < cursor_created)
@@ -152,8 +162,10 @@ async def list_users(
                 query = query.where(User.created_at > cursor_created)
 
     # Count
-    count_query = select(func.count()).select_from(User).where(
-        User.org_id == org_id, User.deleted_at.is_(None)
+    count_query = (
+        select(func.count())
+        .select_from(User)
+        .where(User.org_id == org_id, User.deleted_at.is_(None))
     )
     if status_filter:
         count_query = count_query.where(User.status == status_filter)
@@ -189,7 +201,12 @@ async def list_users(
     }
 
 
-async def update_user(db: AsyncSession, user_id: UUID, first_name: Optional[str] = None, last_name: Optional[str] = None) -> Optional[User]:
+async def update_user(
+    db: AsyncSession,
+    user_id: UUID,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
+) -> Optional[User]:
     """Update user first/last name."""
     user = await get_user(db, user_id)
     if not user:
@@ -260,9 +277,6 @@ async def soft_delete_user(db: AsyncSession, user_id: UUID) -> Optional[User]:
     user.password_reset_required = False
     user.invitation_expires_at = None
     user.mfa_enabled = False
-    user.mfa_secret = None
-    user.mfa_recovery_codes = None
-    user.mfa_recovery_codes_generated_at = None
     user.deleted_at = datetime.now(timezone.utc)
     user.updated_at = datetime.now(timezone.utc)
     await db.flush()
@@ -281,50 +295,44 @@ async def verify_user_email(db: AsyncSession, user_id: UUID) -> Optional[User]:
 
 
 async def update_password(db: AsyncSession, user_id: UUID, new_password: str) -> Optional[User]:
-    """Update user password with policy validation and bcrypt hashing."""
-    valid, error = validate_password_policy(new_password)
-    if not valid:
-        raise ValueError(error)
-
+    """Update user password with org policy + HIBP validation and bcrypt hashing."""
     user = await get_user(db, user_id)
     if not user:
         return None
+
+    valid, error = await validate_password_policy_async(db, new_password, org_id=user.org_id)
+    if not valid:
+        raise ValueError(error)
+
     user.password_hash = hash_password(new_password)
     user.must_change_password = False
     user.password_reset_required = False
     user.password_changed_at = datetime.now(timezone.utc)
-    user.password_expires_at = user.password_changed_at + timedelta(days=settings.PASSWORD_MAX_AGE_DAYS)
+    user.password_expires_at = user.password_changed_at + timedelta(
+        days=settings.PASSWORD_MAX_AGE_DAYS
+    )
     user.invitation_expires_at = None
     user.updated_at = datetime.now(timezone.utc)
     await db.flush()
     return user
 
 
-async def resolve_rbac(db: AsyncSession, user_id: UUID, org_id: UUID) -> tuple[list[str], list[str]]:
-    """Resolve RBAC: get distinct role names and permissions for a user.
-    
-    Returns (roles, permissions)
-    """
-    # Step 1: Get role names
-    roles_query = (
-        select(Role.name)
-        .distinct()
-        .join(GroupRole, GroupRole.role_id == Role.id)
-        .join(GroupMember, GroupMember.group_id == GroupRole.group_id)
-        .where(GroupMember.user_id == user_id, Role.org_id == org_id)
+async def resolve_rbac(
+    db: AsyncSession,
+    user_id: UUID,
+    org_id: UUID,
+    redis=None,
+) -> tuple[list[str], list[str]]:
+    """Resolve RBAC via the permission tables (org-isolated recursive CTE + optional Redis cache)."""
+    from app.services.permission_service import (
+        get_cached_permissions,
+        resolve_effective_permissions,
+        resolve_role_names,
     )
-    roles_result = await db.execute(roles_query)
-    roles = [row[0] for row in roles_result.all()]
 
-    # Step 2: Get permissions  
-    permissions_query = (
-        select(func.unnest(Role.permissions))
-        .distinct()
-        .join(GroupRole, GroupRole.role_id == Role.id)
-        .join(GroupMember, GroupMember.group_id == GroupRole.group_id)
-        .where(GroupMember.user_id == user_id, Role.org_id == org_id)
-    )
-    perms_result = await db.execute(permissions_query)
-    permissions = [row[0] for row in perms_result.all()]
-
-    return roles, permissions
+    roles = await resolve_role_names(db, user_id, org_id)
+    if redis is not None:
+        perms = await get_cached_permissions(redis, db, user_id, org_id)
+    else:
+        perms = await resolve_effective_permissions(db, user_id, org_id)
+    return roles, sorted(perms)

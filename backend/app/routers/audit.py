@@ -24,7 +24,7 @@ async def get_audit_log(
     to_date: Optional[datetime] = Query(None),
     limit: int = Query(50, ge=1, le=100),
     cursor: Optional[str] = Query(None),
-    current_user: dict = Depends(require_permission("audit:read")),
+    current_user: dict = Depends(require_permission("org.audit.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Get paginated audit events with filters."""
@@ -39,7 +39,7 @@ async def get_audit_log(
 async def get_audit_event(
     org_id: UUID,
     event_id: int,
-    current_user: dict = Depends(require_permission("audit:read")),
+    current_user: dict = Depends(require_permission("org.audit.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Get a single audit event by numeric ID."""

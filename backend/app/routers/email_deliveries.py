@@ -52,7 +52,7 @@ async def list_email_deliveries_org(
     to_email: Optional[str] = Query(None),
     limit: int = Query(25, ge=1, le=100),
     cursor: Optional[str] = Query(None),
-    current_user: dict = Depends(require_permission("audit:read")),
+    current_user: dict = Depends(require_permission("org.audit.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List email deliveries for an organization."""

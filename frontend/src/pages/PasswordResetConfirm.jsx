@@ -50,19 +50,19 @@ export default function PasswordResetConfirm() {
       <div className="auth-card mx-auto w-full max-w-md p-8">
         <p className="text-xs font-semibold uppercase tracking-[0.14em] text-primary-700">Account Recovery</p>
         <h1 className="mt-2 text-2xl font-semibold text-dark-100">Choose a new password</h1>
-        <p className="mt-2 text-sm text-dark-400">Use a strong password with upper/lowercase, number, and symbol.</p>
+        <p className="mt-2 text-sm text-dark-400">Use a unique passphrase between 8 and 128 characters that has not appeared in a data breach.</p>
 
         <form onSubmit={onSubmit} className="mt-6 space-y-4">
           {message && <div className="rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-700">{message}</div>}
           {error && <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
           <div>
             <label className="mb-1.5 block text-sm font-medium text-dark-300">New password</label>
-            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required className="input-field" />
+            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} maxLength={128} required className="input-field" />
             <PasswordCriteria password={newPassword} />
           </div>
           <div>
             <label className="mb-1.5 block text-sm font-medium text-dark-300">Confirm password</label>
-            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} required className="input-field" />
+            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} maxLength={128} required className="input-field" />
             <div className="password-criteria">
               <div className={`password-rule ${passwordsMatch ? 'valid' : 'invalid'}`}>
                 <span className="password-rule-dot" />

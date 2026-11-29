@@ -14,57 +14,15 @@ from app.config import settings
 from app.database import async_session_factory, engine
 from app.utils.crypto_utils import hash_password, generate_client_id, generate_client_secret
 from app.models.organization import Organization
+from app.models.permission import Permission
 from app.models.user import User
 from app.models.role import Role
+from app.models.role_permission import RolePermission
 from app.models.group import Group, GroupMember, GroupRole
 from app.models.application import Application
+from app.services.organization_service import SYSTEM_ROLES
 
 from sqlalchemy import select
-
-
-SYSTEM_ROLES = [
-    {
-        "name": "org:admin",
-        "description": "Organization administrator with full access",
-        "permissions": [
-            "org:read", "org:update",
-            "user:create", "user:read", "user:update", "user:delete", "user:reset_password",
-            "app:create", "app:read", "app:update", "app:delete",
-            "group:create", "group:read", "group:update", "group:delete",
-            "group:member:add", "group:member:remove",
-            "role:create", "role:read", "role:update",
-            "audit:read",
-        ],
-    },
-    {
-        "name": "app:manager",
-        "description": "Application manager",
-        "permissions": ["app:create", "app:read", "app:update", "app:delete"],
-    },
-    {
-        "name": "user:manager",
-        "description": "User manager",
-        "permissions": ["user:create", "user:read", "user:update", "user:delete", "user:reset_password"],
-    },
-    {
-        "name": "group:manager",
-        "description": "Group manager",
-        "permissions": [
-            "group:create", "group:read", "group:update", "group:delete",
-            "group:member:add", "group:member:remove",
-        ],
-    },
-    {
-        "name": "viewer",
-        "description": "Read-only viewer",
-        "permissions": ["org:read", "user:read", "app:read", "group:read", "role:read", "audit:read"],
-    },
-    {
-        "name": "member",
-        "description": "Basic member with login access",
-        "permissions": ["auth:login"],
-    },
-]
 
 
 async def seed():
@@ -96,18 +54,38 @@ async def seed():
             await db.flush()
             print(f"  ✓ Created organization: {org.name} ({org.id})")
 
-            # 2. Create 6 system roles
+            # 2. Create system roles and attach role_permissions from registry
             roles = {}
+            perm_cache: dict[str, Permission] = {}
             for role_data in SYSTEM_ROLES:
                 role = Role(
                     org_id=org.id,
                     name=role_data["name"],
                     description=role_data["description"],
-                    permissions=role_data["permissions"],
                     is_system=True,
                 )
                 db.add(role)
                 await db.flush()
+                for perm_key in role_data["permissions"]:
+                    if perm_key not in perm_cache:
+                        perm_res = await db.execute(
+                            select(Permission).where(
+                                Permission.key == perm_key,
+                                Permission.org_id.is_(None),
+                            )
+                        )
+                        perm_obj = perm_res.scalar_one_or_none()
+                        if perm_obj:
+                            perm_cache[perm_key] = perm_obj
+                    perm_obj = perm_cache.get(perm_key)
+                    if perm_obj:
+                        db.add(
+                            RolePermission(
+                                role_id=role.id,
+                                permission_id=perm_obj.id,
+                                effect="allow",
+                            )
+                        )
                 roles[role.name] = role
                 print(f"  ✓ Created role: {role.name}")
 

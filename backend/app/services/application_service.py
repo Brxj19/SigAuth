@@ -5,15 +5,18 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from sqlalchemy import select, func, delete as sa_delete
+from sqlalchemy import delete as sa_delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.app_allowed_permission import AppAllowedPermission
 from app.models.application import Application
 from app.models.application_group_assignment import ApplicationGroupAssignment
 from app.models.application_role_mapping import ApplicationRoleMapping
 from app.models.group import Group, GroupMember
+from app.models.permission import Permission
 from app.models.user import User
+from app.services.permission_service import is_platform_reserved_key, is_wildcard_key
 from app.utils.crypto_utils import generate_client_id, generate_client_secret, hash_password
 from app.utils.pagination import encode_cursor, decode_cursor, build_pagination_response
 
@@ -326,15 +329,15 @@ async def remove_group_from_application(db: AsyncSession, app_id: UUID, group_id
 
 
 async def list_application_role_mappings(db: AsyncSession, app_id: UUID) -> list[ApplicationRoleMapping]:
-    """List role mappings configured for an application."""
+    """List UUID-FK role mappings configured for an application (eager-loading group/role names)."""
     result = await db.execute(
         select(ApplicationRoleMapping)
-        .where(ApplicationRoleMapping.application_id == app_id)
-        .order_by(
-            ApplicationRoleMapping.source_type.asc(),
-            ApplicationRoleMapping.source_value.asc(),
-            ApplicationRoleMapping.app_role.asc(),
+        .options(
+            selectinload(ApplicationRoleMapping.source_group),
+            selectinload(ApplicationRoleMapping.source_role),
         )
+        .where(ApplicationRoleMapping.application_id == app_id)
+        .order_by(ApplicationRoleMapping.app_role.asc(), ApplicationRoleMapping.created_at.asc())
     )
     return list(result.scalars().all())
 
@@ -342,21 +345,33 @@ async def list_application_role_mappings(db: AsyncSession, app_id: UUID) -> list
 async def create_application_role_mapping(
     db: AsyncSession,
     app_id: UUID,
-    source_type: str,
-    source_value: str,
+    *,
+    source_group_id: Optional[UUID] = None,
+    source_role_id: Optional[UUID] = None,
     app_role: str,
 ) -> ApplicationRoleMapping:
-    """Create or return an application role mapping."""
-    normalized_source_type = source_type.strip().lower()
-    normalized_source_value = source_value.strip().lower()
+    """Create or return an application role mapping backed by group or role UUID FK."""
+    if bool(source_group_id) == bool(source_role_id):
+        raise ValueError("Provide exactly one of source_group_id or source_role_id")
+
     normalized_app_role = app_role.strip().lower()
+    if source_group_id is not None:
+        existing_query = select(ApplicationRoleMapping).where(
+            ApplicationRoleMapping.application_id == app_id,
+            ApplicationRoleMapping.source_group_id == source_group_id,
+            ApplicationRoleMapping.app_role == normalized_app_role,
+        )
+    else:
+        existing_query = select(ApplicationRoleMapping).where(
+            ApplicationRoleMapping.application_id == app_id,
+            ApplicationRoleMapping.source_role_id == source_role_id,
+            ApplicationRoleMapping.app_role == normalized_app_role,
+        )
 
     existing = await db.execute(
-        select(ApplicationRoleMapping).where(
-            ApplicationRoleMapping.application_id == app_id,
-            ApplicationRoleMapping.source_type == normalized_source_type,
-            ApplicationRoleMapping.source_value == normalized_source_value,
-            ApplicationRoleMapping.app_role == normalized_app_role,
+        existing_query.options(
+            selectinload(ApplicationRoleMapping.source_group),
+            selectinload(ApplicationRoleMapping.source_role),
         )
     )
     mapping = existing.scalar_one_or_none()
@@ -365,13 +380,21 @@ async def create_application_role_mapping(
 
     mapping = ApplicationRoleMapping(
         application_id=app_id,
-        source_type=normalized_source_type,
-        source_value=normalized_source_value,
+        source_group_id=source_group_id,
+        source_role_id=source_role_id,
         app_role=normalized_app_role,
     )
     db.add(mapping)
     await db.flush()
-    return mapping
+    refreshed = await db.execute(
+        select(ApplicationRoleMapping)
+        .options(
+            selectinload(ApplicationRoleMapping.source_group),
+            selectinload(ApplicationRoleMapping.source_role),
+        )
+        .where(ApplicationRoleMapping.id == mapping.id)
+    )
+    return refreshed.scalar_one()
 
 
 async def delete_application_role_mapping(
@@ -388,3 +411,68 @@ async def delete_application_role_mapping(
     )
     await db.flush()
     return result.rowcount > 0
+
+
+async def list_application_allowed_permissions(
+    db: AsyncSession,
+    org_id: UUID,
+    app_id: UUID,
+) -> list[str]:
+    """Return sorted concrete permission keys allowed for an application."""
+    result = await db.execute(
+        select(Permission.key)
+        .join(AppAllowedPermission, AppAllowedPermission.permission_id == Permission.id)
+        .join(Application, Application.id == AppAllowedPermission.application_id)
+        .where(
+            AppAllowedPermission.application_id == app_id,
+            Application.org_id == org_id,
+            or_(Permission.org_id.is_(None), Permission.org_id == org_id),
+        )
+        .order_by(Permission.key.asc())
+    )
+    return [row[0] for row in result.fetchall()]
+
+
+async def set_application_allowed_permissions(
+    db: AsyncSession,
+    org_id: UUID,
+    app_id: UUID,
+    permission_keys: list[str],
+) -> list[str]:
+    """Replace `app_allowed_permissions` for an application with validated concrete keys."""
+    clean_keys = sorted({k.strip() for k in permission_keys if k and k.strip()})
+    for key in clean_keys:
+        if is_wildcard_key(key) or is_platform_reserved_key(key):
+            raise ValueError(
+                f"Application allowed permissions must be concrete non-wildcard keys (invalid: '{key}')"
+            )
+
+    perm_map: dict[str, Permission] = {}
+    if clean_keys:
+        result = await db.execute(
+            select(Permission).where(
+                Permission.key.in_(clean_keys),
+                or_(Permission.org_id.is_(None), Permission.org_id == org_id),
+            )
+        )
+        for perm in result.scalars().all():
+            perm_map[perm.key] = perm
+
+        unknown = sorted(set(clean_keys) - set(perm_map.keys()))
+        if unknown:
+            raise ValueError(f"Unknown permission key(s): {', '.join(unknown)}")
+
+    await db.execute(
+        sa_delete(AppAllowedPermission).where(AppAllowedPermission.application_id == app_id)
+    )
+    await db.flush()
+
+    for key in clean_keys:
+        db.add(
+            AppAllowedPermission(
+                application_id=app_id,
+                permission_id=perm_map[key].id,
+            )
+        )
+    await db.flush()
+    return clean_keys

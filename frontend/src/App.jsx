@@ -70,23 +70,23 @@ export default function App() {
           <Route path="organizations" element={superAdminOnly(<Organizations />)} />
           <Route path="organizations/new" element={superAdminOnly(<OrganizationNew />)} />
           <Route path="organizations/:id" element={superAdminOnly(<OrganizationDetail />)} />
-          <Route path="users" element={secure(<Users />, ['user:read'])} />
-          <Route path="users/new" element={secure(<UserNew />, ['user:create'])} />
-          <Route path="users/:id" element={secure(<UserDetail />, ['user:read'])} />
-          <Route path="groups" element={secure(<Groups />, ['group:read'])} />
-          <Route path="groups/new" element={secure(<GroupNew />, ['group:create'])} />
-          <Route path="groups/:id" element={secure(<GroupDetail />, ['group:read'])} />
-          <Route path="applications" element={secure(<Applications />, ['app:read'])} />
-          <Route path="applications/new" element={secure(<ApplicationNew />, ['app:create'])} />
-          <Route path="applications/:id" element={secure(<ApplicationDetail />, ['app:read'])} />
-          <Route path="roles" element={secure(<Roles />, ['role:read'])} />
-          <Route path="security" element={secure(<Security />, ['audit:read'])} />
+          <Route path="users" element={secure(<Users />, ['org.users.read'])} />
+          <Route path="users/new" element={secure(<UserNew />, ['org.users.create'])} />
+          <Route path="users/:id" element={secure(<UserDetail />, ['org.users.read'])} />
+          <Route path="groups" element={secure(<Groups />, ['org.groups.read'])} />
+          <Route path="groups/new" element={secure(<GroupNew />, ['org.groups.create'])} />
+          <Route path="groups/:id" element={secure(<GroupDetail />, ['org.groups.read'])} />
+          <Route path="applications" element={secure(<Applications />, ['org.apps.read'])} />
+          <Route path="applications/new" element={secure(<ApplicationNew />, ['org.apps.create'])} />
+          <Route path="applications/:id" element={secure(<ApplicationDetail />, ['org.apps.read'])} />
+          <Route path="roles" element={secure(<Roles />, ['org.roles.read'])} />
+          <Route path="security" element={secure(<Security />, ['org.audit.read'])} />
           <Route path="settings" element={<Settings />} />
           <Route path="search" element={<SearchResults />} />
-          <Route path="audit-log" element={secure(<AuditLog />, ['audit:read'])} />
-          <Route path="audit-log/:eventId" element={secure(<AuditLogDetail />, ['audit:read'])} />
-          <Route path="email-deliveries" element={secure(<EmailDeliveries />, ['audit:read'])} />
-          <Route path="upgrade-access" element={secure(<UpgradeAccess />, ['org:read'])} />
+          <Route path="audit-log" element={secure(<AuditLog />, ['org.audit.read'])} />
+          <Route path="audit-log/:eventId" element={secure(<AuditLogDetail />, ['org.audit.read'])} />
+          <Route path="email-deliveries" element={secure(<EmailDeliveries />, ['org.audit.read'])} />
+          <Route path="upgrade-access" element={secure(<UpgradeAccess />, ['org.read'])} />
         </Route>
         <Route path="*" element={<NotFound />} />
       </Routes>

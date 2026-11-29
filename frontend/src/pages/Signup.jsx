@@ -181,7 +181,7 @@ export default function Signup() {
 
             <div>
               <label className="mb-1.5 block text-sm font-medium text-gray-700">Admin Password</label>
-              <input type="password" className="input-field" value={form.admin_password} onChange={(e) => setForm((f) => ({ ...f, admin_password: e.target.value }))} required />
+              <input type="password" className="input-field" value={form.admin_password} onChange={(e) => setForm((f) => ({ ...f, admin_password: e.target.value }))} maxLength={128} required />
               <PasswordCriteria password={form.admin_password} />
             </div>
 
@@ -192,6 +192,7 @@ export default function Signup() {
                 className="input-field"
                 value={form.admin_confirm_password}
                 onChange={(e) => setForm((f) => ({ ...f, admin_confirm_password: e.target.value }))}
+                maxLength={128}
                 required
               />
               <div className="password-criteria">

@@ -1,24 +1,32 @@
 """Organization service: CRUD, suspend, activate, and onboarding."""
 
-from copy import deepcopy
-from datetime import datetime, timezone, timedelta
 import re
-from urllib.parse import quote, urlparse
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models.group import Group, GroupMember, GroupRole
 from app.models.organization import Organization
+from app.models.permission import Permission
 from app.models.role import Role
+from app.models.role_permission import RolePermission
 from app.models.user import User
-from app.utils.crypto_utils import hash_password, validate_password_policy
-from app.utils.pagination import encode_cursor, decode_cursor, build_pagination_response
-from app.config import settings
 from app.services.user_service import generate_temporary_password
-
+from app.utils.crypto_utils import (
+    hash_password,
+    validate_password_policy,
+    validate_password_policy_async,
+)
+from app.utils.pagination import (
+    build_pagination_response,
+    decode_cursor,
+    encode_cursor,
+)
 
 DEFAULT_SELF_SERVE_LIMITS = {
     "max_users": 5,
@@ -26,9 +34,6 @@ DEFAULT_SELF_SERVE_LIMITS = {
 }
 
 SELF_SERVE_ALLOWED_SCOPES = {"openid", "profile", "email"}
-PAID_PLAN_CODES = {"go", "plus", "pro"}
-LEGACY_ENTERPRISE_PLAN_CODE = "enterprise_manual"
-FREE_PLAN_CODE = "free"
 
 # System roles to seed for every new organization
 SYSTEM_ROLES = [
@@ -36,50 +41,78 @@ SYSTEM_ROLES = [
         "name": "org:admin",
         "description": "Organization administrator with full access",
         "permissions": [
-            "org:read", "org:update",
-            "user:create", "user:read", "user:update", "user:delete", "user:reset_password",
-            "app:create", "app:read", "app:update", "app:delete",
-            "app:group:assign", "app:group:update",
-            "group:create", "group:read", "group:update", "group:delete",
-            "group:member:add", "group:member:remove",
-            "group:role:assign", "group:role:update",
-            "role:create", "role:read", "role:update",
-            "audit:read",
+            "org.*",
+            "custom.*",
+            "auth.login",
         ],
     },
     {
         "name": "app:manager",
         "description": "Application manager",
-        "permissions": ["app:create", "app:read", "app:update", "app:delete", "group:read", "app:group:assign", "app:group:update"],
+        "permissions": [
+            "org.apps.create",
+            "org.apps.read",
+            "org.apps.update",
+            "org.apps.delete",
+            "org.groups.read",
+            "org.apps.groups.assign",
+            "org.apps.groups.update",
+        ],
     },
     {
         "name": "user:manager",
         "description": "User manager",
-        "permissions": ["user:create", "user:read", "user:update", "user:delete", "user:reset_password"],
+        "permissions": [
+            "org.users.create",
+            "org.users.read",
+            "org.users.update",
+            "org.users.delete",
+            "org.users.reset_password",
+        ],
     },
     {
         "name": "group:manager",
         "description": "Group manager",
         "permissions": [
-            "group:create", "group:read", "group:update", "group:delete",
-            "group:member:add", "group:member:remove", "user:read",
-            "role:read", "group:role:assign", "group:role:update",
+            "org.groups.create",
+            "org.groups.read",
+            "org.groups.update",
+            "org.groups.delete",
+            "org.groups.members.add",
+            "org.groups.members.remove",
+            "org.users.read",
+            "org.roles.read",
+            "org.groups.roles.assign",
+            "org.groups.roles.update",
         ],
     },
     {
         "name": "viewer",
         "description": "Read-only viewer",
-        "permissions": ["org:read", "user:read", "app:read", "group:read", "role:read", "audit:read"],
+        "permissions": [
+            "org.read",
+            "org.users.read",
+            "org.apps.read",
+            "org.groups.read",
+            "org.roles.read",
+            "org.audit.read",
+        ],
     },
     {
         "name": "member",
         "description": "Basic member with login access",
-        "permissions": ["auth:login"],
+        "permissions": ["auth.login"],
     },
 ]
 
 
-async def create_organization(db: AsyncSession, name: str, slug: str, display_name: Optional[str] = None, org_settings: Optional[dict] = None) -> Organization:
+async def create_organization(
+    db: AsyncSession,
+    name: str,
+    slug: str,
+    display_name: Optional[str] = None,
+    org_settings: Optional[dict] = None,
+) -> Organization:
     """Create an organization and auto-seed 6 system roles."""
     org = Organization(
         name=name,
@@ -90,16 +123,38 @@ async def create_organization(db: AsyncSession, name: str, slug: str, display_na
     db.add(org)
     await db.flush()
 
-    # Seed system roles
+    # Seed system roles with role_permissions entries
+    perm_cache: dict[str, Permission] = {}
     for role_data in SYSTEM_ROLES:
         role = Role(
             org_id=org.id,
             name=role_data["name"],
             description=role_data["description"],
-            permissions=role_data["permissions"],
             is_system=True,
         )
         db.add(role)
+        await db.flush()
+
+        for perm_key in role_data["permissions"]:
+            if perm_key not in perm_cache:
+                result = await db.execute(
+                    select(Permission).where(
+                        Permission.key == perm_key,
+                        Permission.org_id.is_(None),
+                    )
+                )
+                perm_obj = result.scalar_one_or_none()
+                if perm_obj:
+                    perm_cache[perm_key] = perm_obj
+            perm_obj = perm_cache.get(perm_key)
+            if perm_obj:
+                db.add(
+                    RolePermission(
+                        role_id=role.id,
+                        permission_id=perm_obj.id,
+                        effect="allow",
+                    )
+                )
 
     await db.flush()
     return org
@@ -129,6 +184,7 @@ async def create_organization_with_admin(
     slug: str,
     admin_email: str,
     admin_password: Optional[str] = None,
+    admin_password_hash: Optional[str] = None,
     admin_first_name: Optional[str] = None,
     admin_last_name: Optional[str] = None,
     display_name: Optional[str] = None,
@@ -136,10 +192,21 @@ async def create_organization_with_admin(
     require_password_setup: bool = True,
 ) -> tuple[Organization, User, str]:
     """Create an organization and bootstrap its first org admin."""
-    password_to_store = admin_password or generate_temporary_password()
-    valid, error = validate_password_policy(password_to_store)
-    if not valid:
-        raise ValueError(error)
+    if admin_password_hash:
+        stored_hash = admin_password_hash
+        password_to_store = ""
+    elif admin_password:
+        valid, error = await validate_password_policy_async(db, admin_password, org_id=None)
+        if not valid:
+            raise ValueError(error)
+        password_to_store = admin_password
+        stored_hash = hash_password(password_to_store)
+    else:
+        password_to_store = generate_temporary_password()
+        valid, error = validate_password_policy(password_to_store)
+        if not valid:
+            raise ValueError(error)
+        stored_hash = hash_password(password_to_store)
 
     merged_settings = {
         "signup_origin": "super_admin",
@@ -155,7 +222,7 @@ async def create_organization_with_admin(
     admin_user = User(
         org_id=org.id,
         email=admin_email,
-        password_hash=hash_password(password_to_store),
+        password_hash=stored_hash,
         first_name=admin_first_name,
         last_name=admin_last_name,
         email_verified=False,
@@ -212,13 +279,8 @@ def is_org_limited(settings: Optional[dict[str, Any]]) -> bool:
 
 
 def get_org_limits(settings: Optional[dict[str, Any]]) -> dict[str, int]:
-    """Return normalized limits object for an organization."""
+    """Return normalized limits object from org.settings.limits."""
     if not isinstance(settings, dict):
-        return {}
-    access_tier = str(settings.get("access_tier") or "verified_enterprise").strip().lower()
-    billing = settings.get("billing") if isinstance(settings.get("billing"), dict) else {}
-    current_plan_code = str(billing.get("current_plan_code") or "").strip().lower()
-    if access_tier != "limited" and current_plan_code not in PAID_PLAN_CODES:
         return {}
     raw_limits = settings.get("limits")
     if not isinstance(raw_limits, dict):
@@ -249,14 +311,18 @@ def validate_limited_org_app_policy(
     refresh_token_enabled: bool,
 ) -> Optional[str]:
     """Return policy error string when limited-tier org app config is not allowed."""
-    normalized_scopes = {str(scope).strip() for scope in (allowed_scopes or []) if str(scope).strip()}
+    normalized_scopes = {
+        str(scope).strip() for scope in (allowed_scopes or []) if str(scope).strip()
+    }
 
     if app_type == "m2m":
         return "M2M applications are only available after enterprise verification."
     if refresh_token_enabled:
         return "Refresh tokens are disabled for limited self-serve organizations."
     if normalized_scopes and not normalized_scopes.issubset(SELF_SERVE_ALLOWED_SCOPES):
-        disallowed = sorted(scope for scope in normalized_scopes if scope not in SELF_SERVE_ALLOWED_SCOPES)
+        disallowed = sorted(
+            scope for scope in normalized_scopes if scope not in SELF_SERVE_ALLOWED_SCOPES
+        )
         return f"Requested scopes are restricted in free tier: {', '.join(disallowed)}."
     if any(not _is_local_redirect_uri(uri) for uri in (redirect_uris or [])):
         return "Production/custom-domain redirect URIs are disabled in free tier. Use localhost-style URIs until verified."
@@ -269,11 +335,7 @@ def build_self_serve_settings(existing: Optional[dict[str, Any]] = None) -> dict
     if isinstance(existing, dict):
         payload.update(existing)
     payload.pop("upgrade_request", None)
-    billing = payload.get("billing") if isinstance(payload.get("billing"), dict) else {}
-    billing = deepcopy(billing)
-    billing["current_plan_code"] = FREE_PLAN_CODE
-    billing["subscription"] = None
-    billing.pop("pending_checkout", None)
+    payload.pop("billing", None)
     payload.update(
         {
             "signup_origin": "self_serve",
@@ -283,7 +345,6 @@ def build_self_serve_settings(existing: Optional[dict[str, Any]] = None) -> dict
             "limits": payload.get("limits") or DEFAULT_SELF_SERVE_LIMITS.copy(),
         }
     )
-    payload["billing"] = billing
     return payload
 
 
@@ -292,26 +353,7 @@ def build_verified_enterprise_settings(existing: Optional[dict[str, Any]] = None
     payload: dict[str, Any] = {}
     if isinstance(existing, dict):
         payload.update(existing)
-    billing = payload.get("billing") if isinstance(payload.get("billing"), dict) else {}
-    billing = deepcopy(billing)
-    subscription = billing.get("subscription") if isinstance(billing.get("subscription"), dict) else None
-    normalized_current_plan = str(billing.get("current_plan_code") or "").strip().lower()
-    normalized_subscription_plan = str((subscription or {}).get("plan_code") or "").strip().lower()
-    has_paid_plan = normalized_current_plan in PAID_PLAN_CODES or normalized_subscription_plan in PAID_PLAN_CODES
-
-    if not has_paid_plan:
-        billing["current_plan_code"] = LEGACY_ENTERPRISE_PLAN_CODE
-        billing["subscription"] = {
-            "plan_code": LEGACY_ENTERPRISE_PLAN_CODE,
-            "plan_name": "Admin Provisioned",
-            "status": "active",
-            "managed_manually": True,
-            "cancel_at_period_end": False,
-            "current_period_start": None,
-            "current_period_end": None,
-        }
-        billing.pop("pending_checkout", None)
-
+    payload.pop("billing", None)
     payload.update(
         {
             "access_tier": "verified_enterprise",
@@ -319,11 +361,12 @@ def build_verified_enterprise_settings(existing: Optional[dict[str, Any]] = None
             "limits": {},
         }
     )
-    payload["billing"] = billing
     return payload
 
 
-async def set_organization_access_tier(db: AsyncSession, org_id: UUID, tier: str) -> Optional[Organization]:
+async def set_organization_access_tier(
+    db: AsyncSession, org_id: UUID, tier: str
+) -> Optional[Organization]:
     """Set organization access tier to limited or verified_enterprise."""
     org = await get_organization(db, org_id)
     if not org:
@@ -356,7 +399,9 @@ async def get_organization_by_slug(db: AsyncSession, slug: str) -> Optional[Orga
     return result.scalar_one_or_none()
 
 
-async def list_organizations(db: AsyncSession, limit: int = 25, cursor: Optional[str] = None) -> dict[str, Any]:
+async def list_organizations(
+    db: AsyncSession, limit: int = 25, cursor: Optional[str] = None
+) -> dict[str, Any]:
     """List organizations with cursor-based pagination."""
     query = select(Organization).where(Organization.deleted_at.is_(None))
 
@@ -364,11 +409,14 @@ async def list_organizations(db: AsyncSession, limit: int = 25, cursor: Optional
         cursor_data = decode_cursor(cursor)
         if cursor_data:
             from datetime import datetime as dt
+
             cursor_created = dt.fromisoformat(cursor_data["created_at"])
             query = query.where(Organization.created_at < cursor_created)
 
     # Count total
-    count_query = select(func.count()).select_from(Organization).where(Organization.deleted_at.is_(None))
+    count_query = (
+        select(func.count()).select_from(Organization).where(Organization.deleted_at.is_(None))
+    )
     total_result = await db.execute(count_query)
     total = total_result.scalar() or 0
 
@@ -391,7 +439,12 @@ async def list_organizations(db: AsyncSession, limit: int = 25, cursor: Optional
     }
 
 
-async def update_organization(db: AsyncSession, org_id: UUID, display_name: Optional[str] = None, org_settings: Optional[dict] = None) -> Optional[Organization]:
+async def update_organization(
+    db: AsyncSession,
+    org_id: UUID,
+    display_name: Optional[str] = None,
+    org_settings: Optional[dict] = None,
+) -> Optional[Organization]:
     """Update organization display_name and/or settings."""
     org = await get_organization(db, org_id)
     if not org:
@@ -432,7 +485,9 @@ async def activate_organization(db: AsyncSession, org_id: UUID) -> Optional[Orga
 def _build_deleted_organization_slug(org: Organization) -> str:
     """Create a unique tombstone slug so deleted rows don't block recreation."""
     original_slug = (org.slug or "organization").strip() or "organization"
-    safe_slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in original_slug.lower()).strip("-")
+    safe_slug = "".join(
+        ch if ch.isalnum() or ch == "-" else "-" for ch in original_slug.lower()
+    ).strip("-")
     safe_slug = safe_slug or "organization"
     return f"deleted-{org.id.hex[:12]}-{safe_slug}"
 

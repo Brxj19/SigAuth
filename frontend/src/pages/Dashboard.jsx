@@ -29,15 +29,15 @@ export default function Dashboard() {
       isSuperAdmin
         ? api.get(`/api/v1/admin/organizations/${orgId}`)
         : api.get('/api/v1/me/organization'),
-      hasPermission('user:read')
+      hasPermission('org.users.read')
         ? api.get(`/api/v1/organizations/${orgId}/users?limit=1`)
         : Promise.resolve({ data: { pagination: { total: 0 } } }),
       showMyApps
         ? api.get('/api/v1/me/applications')
-        : hasPermission('app:read')
+        : hasPermission('org.apps.read')
           ? api.get(`/api/v1/organizations/${orgId}/applications?limit=1`)
           : Promise.resolve({ data: { data: [], pagination: { total: 0 } } }),
-      hasPermission('audit:read')
+      hasPermission('org.audit.read')
         ? api.get(`/api/v1/organizations/${orgId}/audit-log?limit=8`)
         : Promise.resolve({ data: { data: [] } }),
       api.get('/api/v1/me/sessions').catch(() => ({ data: { data: [] } })),
@@ -167,7 +167,7 @@ export default function Dashboard() {
               <h2 className="text-base font-semibold text-gray-900">Recent Activity</h2>
               <p className="text-sm text-gray-600">Latest authentication and admin events.</p>
             </div>
-            {hasPermission('audit:read') ? (
+            {hasPermission('org.audit.read') ? (
               <Link to="/audit-log" className="text-sm font-medium text-indigo-600 hover:text-indigo-700">View all</Link>
             ) : null}
           </div>
@@ -240,13 +240,13 @@ export default function Dashboard() {
             </div>
           )}
           <div className="grid grid-cols-2 gap-3 border-t border-gray-200 p-5">
-            {hasPermission('user:read') ? (
+            {hasPermission('org.users.read') ? (
               <Link to="/users" className="rounded-lg border border-gray-200 p-3 text-sm text-gray-700 transition-colors hover:bg-gray-50">
                 <span className="mb-1 flex items-center gap-2 font-medium"><UsersIcon className="h-4 w-4 text-indigo-600" />Users</span>
                 Manage identities
               </Link>
             ) : null}
-            {hasPermission('audit:read') ? (
+            {hasPermission('org.audit.read') ? (
               <Link to="/security" className="rounded-lg border border-gray-200 p-3 text-sm text-gray-700 transition-colors hover:bg-gray-50">
                 <span className="mb-1 flex items-center gap-2 font-medium"><SecurityIcon className="h-4 w-4 text-indigo-600" />Security</span>
                 Review controls

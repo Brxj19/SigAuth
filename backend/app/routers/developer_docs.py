@@ -646,25 +646,35 @@ print(response.json())</pre>
     </article>
   </main>
 
-  <script>
-    const buttons = document.querySelectorAll(".copy-btn");
-    buttons.forEach((btn) => {{
-      btn.addEventListener("click", async () => {{
-        const targetId = btn.getAttribute("data-copy");
-        const el = document.getElementById(targetId);
-        if (!el) return;
-        try {{
-          await navigator.clipboard.writeText(el.innerText);
-          const prev = btn.innerText;
-          btn.innerText = "Copied";
-          setTimeout(() => {{ btn.innerText = prev; }}, 900);
-        }} catch (e) {{
-          btn.innerText = "Copy failed";
-          setTimeout(() => {{ btn.innerText = "Copy"; }}, 1100);
-        }}
-      }});
-    }});
-  </script>
+  <script src="/docs/copy.js" defer></script>
 </body>
 </html>"""
     )
+
+
+@router.get("/docs/copy.js")
+async def developer_docs_copy_script():
+    """External copy-button script for /docs (compliant with CSP script-src 'self')."""
+    from fastapi.responses import Response
+
+    js = """document.addEventListener("DOMContentLoaded", () => {
+  const buttons = document.querySelectorAll(".copy-btn");
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const targetId = btn.getAttribute("data-copy");
+      const el = document.getElementById(targetId);
+      if (!el) return;
+      try {
+        await navigator.clipboard.writeText(el.innerText);
+        const prev = btn.innerText;
+        btn.innerText = "Copied";
+        setTimeout(() => { btn.innerText = prev; }, 900);
+      } catch (e) {
+        btn.innerText = "Copy failed";
+        setTimeout(() => { btn.innerText = "Copy"; }, 1100);
+      }
+    });
+  });
+});
+"""
+    return Response(content=js, media_type="application/javascript")

@@ -13,7 +13,7 @@ export default function Groups() {
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
-  const canCreateGroups = userHasPermission(claims, 'group:create');
+  const canCreateGroups = userHasPermission(claims, 'org.groups.create');
 
   const fetchGroups = async (loadMore = false) => {
     if (!orgId) return;

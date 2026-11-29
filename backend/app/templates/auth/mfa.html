@@ -1,0 +1,89 @@
+{% extends "auth/base.html" %}
+
+{% block title %}{{ t.mfa_title }} - {{ client_name }}{% endblock %}
+
+{% block body %}
+<div class="shell" role="main" id="main-content">
+    <section class="context" aria-label="{{ t.authorization_request }}">
+        <div class="eyebrow">{{ t.authorization_request }}</div>
+        <h1>{{ client_name }} {{ t.wants_access }} {{ product_name }}.</h1>
+        <p class="context-copy">{{ t.mfa_context_copy }}</p>
+        <div class="client-card">
+            <div class="client-top">
+                {% if client_logo_url %}
+                <img src="{{ client_logo_url }}" alt="{{ client_name }} logo" class="client-logo-image" />
+                {% else %}
+                <div class="client-logo-fallback" aria-hidden="true">{{ client_name[:2]|upper }}</div>
+                {% endif %}
+                <div>
+                    <div class="client-label">{{ t.requesting_application }}</div>
+                    <div class="client-name">{{ client_name }}</div>
+                    <div class="client-host">{{ redirect_host or t.unknown_host }}</div>
+                </div>
+            </div>
+            <div class="scope-panel">
+                <h2>{{ t.requesting_access }}</h2>
+                <ul class="scope-list" aria-label="{{ t.requested_permissions }}">
+                    {% for scope in scopes %}
+                    <li class="scope-item">
+                        <div class="scope-icon" aria-hidden="true"></div>
+                        <div>
+                            <strong>{{ scope.label }}</strong>
+                            <p>{{ scope.description }}</p>
+                        </div>
+                    </li>
+                    {% endfor %}
+                </ul>
+            </div>
+        </div>
+    </section>
+    <section class="signin" aria-label="{{ t.mfa_title }}">
+        <div class="brand-row">
+            <div class="brand-lock">
+                <img src="{{ product_logo_url }}" alt="{{ product_name }} logo" />
+            </div>
+            <div class="brand-copy">
+                <strong>{{ product_name }}</strong>
+                <span>{{ product_tagline }}</span>
+            </div>
+        </div>
+        <h2>{{ page_title }}</h2>
+        <p class="subtitle">{{ page_subtitle }}</p>
+        {% if error_message %}
+        <div class="error" role="alert" data-visible>{{ error_message }}</div>
+        {% endif %}
+        {% if challenge_type == "setup" %}
+            {% if qr_code_data_url %}
+            <div class="qr-box">
+                <img src="{{ qr_code_data_url }}" alt="{{ t.qr_alt }}" class="qr-image" />
+            </div>
+            {% endif %}
+            <ol class="steps" aria-label="{{ t.setup_steps }}">
+                <li>{{ t.setup_step_1 }}</li>
+                <li>{{ t.setup_step_2 }}</li>
+                <li>{{ t.setup_step_3 }}</li>
+                <li>{{ t.setup_step_4 }}</li>
+            </ol>
+            {% if manual_entry_key %}
+            <div class="setup-box">
+                <strong>{{ t.manual_setup_key }}</strong>
+                <div class="setup-key" aria-label="{{ t.manual_setup_key }}">{{ manual_entry_key }}</div>
+            </div>
+            {% endif %}
+        {% endif %}
+        <form method="POST" action="/api/v1/authorize/mfa-submit" aria-label="{{ t.mfa_form }}">
+            <input type="hidden" name="tx" value="{{ tx_id }}" />
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <input type="hidden" name="challenge_token" value="{{ challenge_token }}" />
+            <label for="code">{{ code_label }}</label>
+            <input type="text" id="code" name="code"
+                {% if challenge_type == "setup" %}inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="{{ t.code_placeholder_setup }}"
+                {% else %}maxlength="24" autocomplete="one-time-code" placeholder="{{ t.code_placeholder_verify }}"
+                {% endif %}
+                required autofocus />
+            <button type="submit">{{ submit_label }}</button>
+        </form>
+        <p class="disclosure">{{ t.mfa_disclosure }}</p>
+    </section>
+</div>
+{% endblock %}

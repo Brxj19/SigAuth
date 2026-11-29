@@ -8,7 +8,7 @@ from uuid import UUID
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: Optional[str] = Field(None, min_length=8)
+    password: Optional[str] = Field(None, min_length=8, max_length=128)
     first_name: Optional[str] = None
     last_name: Optional[str] = None
     group_ids: Optional[list[UUID]] = None
@@ -79,7 +79,7 @@ class UserListResponse(BaseModel):
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(..., max_length=128)
 
 
 class LoginResponse(BaseModel):
@@ -103,7 +103,7 @@ class PasswordResetRequest(BaseModel):
 
 class PasswordResetConfirm(BaseModel):
     token: str
-    new_password: str = Field(..., min_length=8)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 class AccountPreferencesResponse(BaseModel):

@@ -40,8 +40,10 @@ clean-docker: ## Stop stack and remove volumes (destroys data)
 
 # ── Backend (local dev) ──────────────────────────────────
 
+PYTHON3 := $(shell command -v python3.12 2>/dev/null || echo python3)
+
 $(VENV_STAMP): Makefile
-	cd $(BACKEND_DIR) && python3 -m venv .venv
+	cd $(BACKEND_DIR) && $(PYTHON3) -m venv .venv
 	$(VENV_BIN)/pip install --upgrade pip setuptools wheel
 	touch $(VENV_STAMP)
 

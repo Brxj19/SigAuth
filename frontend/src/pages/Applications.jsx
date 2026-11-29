@@ -25,8 +25,8 @@ export default function Applications() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [permissionMessage, setPermissionMessage] = useState('');
-  const canCreateApplications = isSuperAdmin || userHasPermission(claims, 'app:create');
-  const canLaunchApplications = isSuperAdmin || userHasPermission(claims, 'app:update');
+  const canCreateApplications = isSuperAdmin || userHasPermission(claims, 'org.apps.create');
+  const canLaunchApplications = isSuperAdmin || userHasPermission(claims, 'org.apps.update');
   const maxApps = Number(planStatus?.limits?.max_apps || 0);
   const appLimitReached = !!maxApps && totalApps >= maxApps;
 

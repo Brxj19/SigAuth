@@ -29,6 +29,7 @@ from app.services.mfa_service import (
     build_totp_uri,
     build_totp_qr_data_url,
     cache_pending_mfa_setup,
+    clear_mfa_methods,
     clear_pending_mfa_setup,
     count_recovery_codes,
     decrypt_totp_secret,
@@ -36,7 +37,11 @@ from app.services.mfa_service import (
     generate_totp_secret,
     generate_recovery_codes,
     get_pending_mfa_setup,
+    get_user_recovery_method,
+    get_user_totp_method,
     is_org_mfa_enforced,
+    save_recovery_codes,
+    save_totp_method,
     serialize_recovery_codes,
     verify_totp_code,
 )
@@ -111,7 +116,11 @@ async def update_my_profile_endpoint(
             last_name = None
 
     if "profile_image_url" in updates:
-        profile_image_url = updates["profile_image_url"].strip() if updates["profile_image_url"] is not None else None
+        profile_image_url = (
+            updates["profile_image_url"].strip()
+            if updates["profile_image_url"] is not None
+            else None
+        )
         if profile_image_url == "":
             profile_image_url = None
 
@@ -123,7 +132,9 @@ async def update_my_profile_endpoint(
         profile_image_url=profile_image_url,
     )
     if not user:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "User not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "User not found"}
+        )
 
     await write_audit_event(
         db=db,
@@ -149,7 +160,9 @@ async def get_my_organization_endpoint(
     """Return current user's organization profile for account-facing UI."""
     org = await get_organization(db, current_user["user"].org_id)
     if not org:
-        raise HTTPException(404, detail={"error": "not_found", "error_description": "Organization not found"})
+        raise HTTPException(
+            404, detail={"error": "not_found", "error_description": "Organization not found"}
+        )
 
     settings = org.settings or {}
     return CurrentOrganizationResponse(
@@ -272,14 +285,23 @@ async def update_my_notification_preferences_endpoint(
     """Update per-event notification preferences for the signed-in user."""
     updates = body.get("preferences", [])
     if not isinstance(updates, list):
-        raise HTTPException(400, detail={"error": "invalid_request", "error_description": "preferences must be a list"})
+        raise HTTPException(
+            400,
+            detail={"error": "invalid_request", "error_description": "preferences must be a list"},
+        )
 
     normalized = []
     for item in updates:
         event_key = item.get("event_key")
         enabled = item.get("enabled")
         if event_key not in SUPPORTED_NOTIFICATION_EVENTS or not isinstance(enabled, bool):
-            raise HTTPException(400, detail={"error": "invalid_request", "error_description": "Invalid preference payload"})
+            raise HTTPException(
+                400,
+                detail={
+                    "error": "invalid_request",
+                    "error_description": "Invalid preference payload",
+                },
+            )
         pref = await set_notification_preference(db, current_user["user_id"], event_key, enabled)
         normalized.append({"event_key": pref.event_key, "enabled": pref.enabled})
 
@@ -302,24 +324,34 @@ async def get_my_mfa_status_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Return current user's MFA status and whether tenant policy requires it."""
+    user = current_user["user"]
+    totp_method = await get_user_totp_method(db, user.id)
+    recovery_method = await get_user_recovery_method(db, user.id)
     return MfaStatusResponse(
-        enabled=bool(current_user["user"].mfa_enabled and current_user["user"].mfa_secret),
-        org_enforced=await is_org_mfa_enforced(db, current_user["user"]),
-        recovery_codes_remaining=count_recovery_codes(current_user["user"].mfa_recovery_codes),
+        enabled=bool(user.mfa_enabled and totp_method),
+        org_enforced=await is_org_mfa_enforced(db, user),
+        recovery_codes_remaining=count_recovery_codes(
+            recovery_method.secret if recovery_method else None
+        ),
     )
 
 
 @router.post("/mfa/setup", response_model=MfaSetupResponse)
 async def start_my_mfa_setup_endpoint(
     current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
     """Start TOTP setup for the current user."""
     user = current_user["user"]
-    if user.mfa_enabled and user.mfa_secret:
+    totp_method = await get_user_totp_method(db, user.id)
+    if user.mfa_enabled and totp_method:
         raise HTTPException(
             status_code=409,
-            detail={"error": "mfa_already_enabled", "error_description": "MFA is already enabled for this account."},
+            detail={
+                "error": "mfa_already_enabled",
+                "error_description": "MFA is already enabled for this account.",
+            },
         )
 
     secret = generate_totp_secret()
@@ -348,20 +380,25 @@ async def confirm_my_mfa_setup_endpoint(
     if not secret:
         raise HTTPException(
             status_code=400,
-            detail={"error": "mfa_setup_not_started", "error_description": "Start MFA setup again to continue."},
+            detail={
+                "error": "mfa_setup_not_started",
+                "error_description": "Start MFA setup again to continue.",
+            },
         )
 
     if not verify_totp_code(secret, body.code):
         raise HTTPException(
             status_code=400,
-            detail={"error": "invalid_mfa_code", "error_description": "Authenticator code is invalid."},
+            detail={
+                "error": "invalid_mfa_code",
+                "error_description": "Authenticator code is invalid.",
+            },
         )
 
     user.mfa_enabled = True
-    user.mfa_secret = encrypt_totp_secret(secret)
+    await save_totp_method(db, user.id, encrypt_totp_secret(secret))
     backup_codes = generate_recovery_codes()
-    user.mfa_recovery_codes = serialize_recovery_codes(backup_codes)
-    user.mfa_recovery_codes_generated_at = datetime.now(timezone.utc)
+    await save_recovery_codes(db, user.id, serialize_recovery_codes(backup_codes))
     user.updated_at = datetime.now(timezone.utc)
     await db.flush()
     await clear_pending_mfa_setup(redis, user.id)
@@ -408,29 +445,37 @@ async def disable_my_mfa_endpoint(
             },
         )
 
-    if not user.mfa_enabled or not user.mfa_secret:
+    totp_method = await get_user_totp_method(db, user.id)
+    if not user.mfa_enabled or not totp_method:
         raise HTTPException(
             status_code=400,
-            detail={"error": "mfa_not_enabled", "error_description": "MFA is not enabled for this account."},
+            detail={
+                "error": "mfa_not_enabled",
+                "error_description": "MFA is not enabled for this account.",
+            },
         )
 
     if not verify_password(body.current_password, user.password_hash):
         raise HTTPException(
             status_code=400,
-            detail={"error": "invalid_credentials", "error_description": "Current password is incorrect."},
+            detail={
+                "error": "invalid_credentials",
+                "error_description": "Current password is incorrect.",
+            },
         )
 
-    secret = decrypt_totp_secret(user.mfa_secret)
+    secret = decrypt_totp_secret(totp_method.secret)
     if not secret or not verify_totp_code(secret, body.code):
         raise HTTPException(
             status_code=400,
-            detail={"error": "invalid_mfa_code", "error_description": "Authenticator code is invalid."},
+            detail={
+                "error": "invalid_mfa_code",
+                "error_description": "Authenticator code is invalid.",
+            },
         )
 
     user.mfa_enabled = False
-    user.mfa_secret = None
-    user.mfa_recovery_codes = None
-    user.mfa_recovery_codes_generated_at = None
+    await clear_mfa_methods(db, user.id)
     user.updated_at = datetime.now(timezone.utc)
     await db.flush()
 
@@ -466,28 +511,37 @@ async def regenerate_my_mfa_recovery_codes_endpoint(
 ):
     """Replace recovery codes after verifying current password and authenticator code."""
     user = current_user["user"]
-    if not user.mfa_enabled or not user.mfa_secret:
+    totp_method = await get_user_totp_method(db, user.id)
+    if not user.mfa_enabled or not totp_method:
         raise HTTPException(
             status_code=400,
-            detail={"error": "mfa_not_enabled", "error_description": "MFA must be enabled before recovery codes can be regenerated."},
+            detail={
+                "error": "mfa_not_enabled",
+                "error_description": "MFA must be enabled before recovery codes can be regenerated.",
+            },
         )
 
     if not verify_password(body.current_password, user.password_hash):
         raise HTTPException(
             status_code=400,
-            detail={"error": "invalid_credentials", "error_description": "Current password is incorrect."},
+            detail={
+                "error": "invalid_credentials",
+                "error_description": "Current password is incorrect.",
+            },
         )
 
-    secret = decrypt_totp_secret(user.mfa_secret)
+    secret = decrypt_totp_secret(totp_method.secret)
     if not secret or not verify_totp_code(secret, body.code):
         raise HTTPException(
             status_code=400,
-            detail={"error": "invalid_mfa_code", "error_description": "Authenticator code is invalid."},
+            detail={
+                "error": "invalid_mfa_code",
+                "error_description": "Authenticator code is invalid.",
+            },
         )
 
     backup_codes = generate_recovery_codes()
-    user.mfa_recovery_codes = serialize_recovery_codes(backup_codes)
-    user.mfa_recovery_codes_generated_at = datetime.now(timezone.utc)
+    await save_recovery_codes(db, user.id, serialize_recovery_codes(backup_codes))
     user.updated_at = datetime.now(timezone.utc)
     await db.flush()
 

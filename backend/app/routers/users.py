@@ -35,6 +35,12 @@ from app.config import settings
 from datetime import datetime, timedelta, timezone
 from app.services.organization_service import get_org_limits, is_org_limited
 from app.services.group_service import get_group, get_group_roles
+from app.services.permission_service import (
+    has_permission,
+    invalidate_org_permissions,
+    invalidate_user_permissions,
+    resolve_role_effective_permissions,
+)
 
 router = APIRouter(prefix="/api/v1/organizations/{org_id}/users", tags=["users"])
 
@@ -66,7 +72,9 @@ async def _ensure_group_assignments_allowed(
     if not group_ids:
         return
 
-    if not current_user.get("is_super_admin") and "group:member:add" not in (current_user.get("permissions") or []):
+    if not current_user.get("is_super_admin") and not has_permission(
+        current_user.get("permissions") or [], "org.groups.members.add"
+    ):
         raise HTTPException(
             status_code=403,
             detail={
@@ -75,11 +83,13 @@ async def _ensure_group_assignments_allowed(
             },
         )
 
+    caller_perms = set(current_user.get("permissions") or [])
     for group_id in group_ids:
         group = await get_group(db, group_id)
         if not group or group.org_id != org_id:
             raise HTTPException(404, detail={"error": "not_found", "error_description": "Group not found"})
-        if await _group_has_protected_role(db, group_id) and not _can_manage_protected_accounts(current_user):
+        group_roles = await get_group_roles(db, group_id)
+        if any(role.name in PROTECTED_ROLE_NAMES for role in group_roles) and not _can_manage_protected_accounts(current_user):
             raise HTTPException(
                 status_code=403,
                 detail={
@@ -87,6 +97,19 @@ async def _ensure_group_assignments_allowed(
                     "error_description": "Only organization admins can assign users into protected admin groups.",
                 },
             )
+        if not current_user.get("is_super_admin"):
+            for role in group_roles:
+                role_effective = await resolve_role_effective_permissions(db, role.id, org_id)
+                if any(not has_permission(caller_perms, p) for p in role_effective):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "privilege_escalation_forbidden",
+                            "error_description": (
+                                f"Cannot assign users to group '{group.name}' because role '{role.name}' grants permissions you do not hold."
+                            ),
+                        },
+                    )
 
 
 async def _ensure_target_user_manageable(
@@ -112,7 +135,7 @@ async def _ensure_target_user_manageable(
             },
         )
 
-    target_roles, _ = await resolve_rbac(db, target_user.id, target_user.org_id)
+    target_roles, target_perms = await resolve_rbac(db, target_user.id, target_user.org_id)
     target_has_protected_access = bool(target_user.is_super_admin or any(role in PROTECTED_ROLE_NAMES for role in target_roles))
     if target_has_protected_access and not _can_manage_protected_accounts(current_user):
         raise HTTPException(
@@ -122,6 +145,17 @@ async def _ensure_target_user_manageable(
                 "error_description": "Only organization admins can manage administrator accounts.",
             },
         )
+
+    if not current_user.get("is_super_admin"):
+        caller_perms = set(current_user.get("permissions") or [])
+        if any(not has_permission(caller_perms, p) for p in target_perms):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "protected_user_forbidden",
+                    "error_description": "Cannot manage a user who holds permissions you do not possess.",
+                },
+            )
 
 
 async def invalidate_active_reset_tokens(db: AsyncSession, user_id: UUID) -> None:
@@ -143,8 +177,9 @@ async def invalidate_active_reset_tokens(db: AsyncSession, user_id: UUID) -> Non
 async def create_user_endpoint(
     org_id: UUID,
     body: UserCreate,
-    current_user: dict = Depends(require_permission("user:create")),
+    current_user: dict = Depends(require_permission("org.users.create")),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """Create a user and send onboarding invitation email."""
     await _ensure_group_assignments_allowed(db, org_id, body.group_ids, current_user)
@@ -203,6 +238,7 @@ async def create_user_endpoint(
         metadata={
             "actor_id": str(current_user["user_id"]),
             "new_user_id": str(user.id),
+            "group_ids": [str(gid) for gid in (body.group_ids or [])],
             "onboarding_expires_at": token_record.expires_at.isoformat(),
         }
     )
@@ -221,7 +257,11 @@ async def create_user_endpoint(
         message=f"{current_user.get('email', 'An admin')} created user {user.email}.",
     )
 
-    return UserResponse.model_validate(user)
+    resp = UserResponse.model_validate(user)
+    if body.group_ids:
+        await db.commit()
+        await invalidate_org_permissions(redis, org_id)
+    return resp
 
 
 @router.get("", response_model=UserListResponse)
@@ -232,7 +272,7 @@ async def list_users_endpoint(
     sort: str = Query("created_at:desc"),
     filter_status: Optional[str] = Query(None, alias="filter[status]"),
     filter_email: Optional[str] = Query(None, alias="filter[email_contains]"),
-    current_user: dict = Depends(require_permission("user:read")),
+    current_user: dict = Depends(require_permission("org.users.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """List users with cursor-based pagination and filters."""
@@ -247,7 +287,7 @@ async def list_users_endpoint(
 async def get_user_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:read")),
+    current_user: dict = Depends(require_permission("org.users.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Get user detail with group memberships and effective roles."""
@@ -280,13 +320,25 @@ async def update_user_endpoint(
     org_id: UUID,
     user_id: UUID,
     body: UserUpdate,
-    current_user: dict = Depends(require_permission("user:update")),
+    current_user: dict = Depends(require_permission("org.users.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Update user first_name, last_name."""
     target_user = await _get_org_user_or_404(db, org_id, user_id)
     await _ensure_target_user_manageable(db, current_user, target_user)
     user = await update_user(db, user_id, body.first_name, body.last_name)
+    await write_audit_event(
+        db,
+        "user.updated",
+        "user",
+        str(user_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={
+            "first_name": user.first_name if user else body.first_name,
+            "last_name": user.last_name if user else body.last_name,
+        },
+    )
     return UserResponse.model_validate(user)
 
 
@@ -294,7 +346,7 @@ async def update_user_endpoint(
 async def suspend_user_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:update")),
+    current_user: dict = Depends(require_permission("org.users.update")),
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
@@ -329,14 +381,17 @@ async def suspend_user_endpoint(
         message=f"{current_user.get('email', 'An admin')} suspended user {user.email}.",
     )
 
-    return UserResponse.model_validate(user)
+    resp = UserResponse.model_validate(user)
+    await db.commit()
+    await invalidate_user_permissions(redis, org_id, user_id)
+    return resp
 
 
 @router.post("/{user_id}/unlock")
 async def unlock_user_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:update")),
+    current_user: dict = Depends(require_permission("org.users.update")),
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
@@ -364,14 +419,17 @@ async def unlock_user_endpoint(
         title="User unlocked",
         message=f"{current_user.get('email', 'An admin')} unlocked user {user.email}.",
     )
-    return UserResponse.model_validate(user)
+    resp = UserResponse.model_validate(user)
+    await db.commit()
+    await invalidate_user_permissions(redis, org_id, user_id)
+    return resp
 
 
 @router.post("/{user_id}/reset-password")
 async def reset_password_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:reset_password")),
+    current_user: dict = Depends(require_permission("org.users.reset_password")),
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
@@ -397,6 +455,15 @@ async def reset_password_endpoint(
     )
     db.add(token_record)
     await db.flush()
+    await write_audit_event(
+        db,
+        "user.password_reset_initiated",
+        "user",
+        str(user.id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"email": user.email},
+    )
     await send_password_reset_email(db, user.email, reset_token, org_id=user.org_id, user_id=user.id)
     await send_admin_activity_notification(
         db=db,
@@ -413,7 +480,7 @@ async def reset_password_endpoint(
 async def delete_user_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:delete")),
+    current_user: dict = Depends(require_permission("org.users.delete")),
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
@@ -428,6 +495,15 @@ async def delete_user_endpoint(
         await revoke_provider_session(db=db, redis=redis, jti=jti, reason="user_deleted")
 
     await soft_delete_user(db, user_id)
+    await write_audit_event(
+        db,
+        "user.deleted",
+        "user",
+        str(user_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"email": user.email},
+    )
     await send_admin_activity_notification(
         db=db,
         org_id=org_id,
@@ -435,6 +511,8 @@ async def delete_user_endpoint(
         title="User deleted",
         message=f"{current_user.get('email', 'An admin')} deleted user {user.email}.",
     )
+    await db.commit()
+    await invalidate_user_permissions(redis, org_id, user_id)
     return {"message": "User deleted"}
 
 
@@ -442,7 +520,7 @@ async def delete_user_endpoint(
 async def revoke_sessions_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:update")),
+    current_user: dict = Depends(require_permission("org.users.update")),
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
@@ -456,6 +534,17 @@ async def revoke_sessions_endpoint(
     for jti in jtis:
         await revoke_provider_session(db=db, redis=redis, jti=jti, reason="sessions_revoked")
 
+    await write_audit_event(
+        db,
+        "user.sessions_revoked",
+        "user",
+        str(user_id),
+        org_id=org_id,
+        actor_id=current_user["user_id"],
+        metadata={"revoked_count": len(jtis)},
+    )
+    await db.commit()
+    await invalidate_user_permissions(redis, org_id, user_id)
     return {"message": f"Revoked {len(jtis)} sessions"}
 
 
@@ -463,7 +552,7 @@ async def revoke_sessions_endpoint(
 async def get_notification_preferences_endpoint(
     org_id: UUID,
     user_id: UUID,
-    current_user: dict = Depends(require_permission("user:read")),
+    current_user: dict = Depends(require_permission("org.users.read")),
     db: AsyncSession = Depends(get_db),
 ):
     """Get effective notification preferences for a user."""
@@ -483,7 +572,7 @@ async def update_notification_preferences_endpoint(
     org_id: UUID,
     user_id: UUID,
     body: dict,
-    current_user: dict = Depends(require_permission("user:update")),
+    current_user: dict = Depends(require_permission("org.users.update")),
     db: AsyncSession = Depends(get_db),
 ):
     """Update notification preferences for a user."""

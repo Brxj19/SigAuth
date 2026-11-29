@@ -10,7 +10,7 @@ class OrganizationSelfServeSignupRequest(BaseModel):
     organization_name: str = Field(..., min_length=2, max_length=100)
     organization_slug: Optional[str] = Field(default=None, min_length=2, max_length=100, pattern=r"^[a-z0-9\-]+$")
     admin_email: EmailStr
-    admin_password: str = Field(..., min_length=8)
+    admin_password: str = Field(..., min_length=8, max_length=128)
     admin_first_name: Optional[str] = None
     admin_last_name: Optional[str] = None
 

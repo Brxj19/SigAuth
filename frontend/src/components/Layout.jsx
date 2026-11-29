@@ -30,10 +30,10 @@ import {
 const navItems = [
   { to: '/dashboard', label: 'Dashboard', icon: DashboardIcon },
   { to: '/my-apps', label: 'My Apps', icon: ApplicationsIcon, userOnly: true },
-  { to: '/applications', label: 'Applications', icon: ApplicationsIcon, permission: 'app:read' },
-  { to: '/users', label: 'Users', icon: UsersIcon, permission: 'user:read' },
-  { to: '/groups', label: 'Groups', icon: GroupsIcon, permission: 'group:read' },
-  { to: '/security', label: 'Security', icon: SecurityIcon, permission: 'audit:read' },
+  { to: '/applications', label: 'Applications', icon: ApplicationsIcon, permission: 'org.apps.read' },
+  { to: '/users', label: 'Users', icon: UsersIcon, permission: 'org.users.read' },
+  { to: '/groups', label: 'Groups', icon: GroupsIcon, permission: 'org.groups.read' },
+  { to: '/security', label: 'Security', icon: SecurityIcon, permission: 'org.audit.read' },
   { to: '/settings', label: 'Settings', icon: SettingsIcon },
 ];
 
@@ -42,9 +42,9 @@ const adminNavItems = [
 ];
 
 const operationsItems = [
-  { to: '/roles', label: 'Roles', icon: RolesIcon, permission: 'role:read' },
-  { to: '/audit-log', label: 'Audit Log', icon: SecurityIcon, permission: 'audit:read' },
-  { to: '/email-deliveries', label: 'Email Queue', icon: BellIcon, permission: 'audit:read' },
+  { to: '/roles', label: 'Roles', icon: RolesIcon, permission: 'org.roles.read' },
+  { to: '/audit-log', label: 'Audit Log', icon: SecurityIcon, permission: 'org.audit.read' },
+  { to: '/email-deliveries', label: 'Email Queue', icon: BellIcon, permission: 'org.audit.read' },
 ];
 
 export default function Layout() {

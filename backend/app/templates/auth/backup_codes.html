@@ -1,0 +1,44 @@
+{% extends "auth/base.html" %}
+
+{% block title %}{{ t.backup_codes_title }}{% endblock %}
+
+{% block body %}
+<div class="shell" role="main" id="main-content">
+    <section class="context" aria-label="{{ t.recovery_codes }}">
+        <div class="eyebrow">{{ t.recovery_codes }}</div>
+        <h1>{{ t.backup_codes_heading }}</h1>
+        <p class="context-copy">{{ t.backup_codes_context|format_html(product_name=product_name) }}</p>
+        <div class="motion-card" aria-hidden="true">
+            <div class="shield-badge">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                    <path d="m9 12 2 2 4-4"/>
+                </svg>
+            </div>
+        </div>
+    </section>
+    <section class="signin" aria-label="{{ t.backup_codes_title }}">
+        <div class="brand-row">
+            <div class="brand-lock">
+                <img src="{{ product_logo_url }}" alt="{{ product_name }} logo" />
+            </div>
+            <div class="brand-copy">
+                <strong>{{ product_name }}</strong>
+                <span>{{ client_name }} {{ t.authorization_lc }}</span>
+            </div>
+        </div>
+        <h2>{{ t.backup_codes_ready }}</h2>
+        <p class="subtitle">{{ t.backup_codes_shown_once }}</p>
+        <div class="backup-panel" role="region" aria-label="{{ t.backup_codes_title }}">
+            <ul class="backup-list">
+                {% for code in backup_codes %}
+                <li>{{ code }}</li>
+                {% endfor %}
+            </ul>
+            <textarea class="backup-copy" rows="6" readonly aria-label="{{ t.backup_codes_copyable }}">{{ backup_codes|join('\n') }}</textarea>
+            <p class="backup-note">{{ t.backup_codes_note }}</p>
+        </div>
+        <a href="{{ redirect_url }}" class="cta-link">{{ t.backup_codes_saved }}</a>
+    </section>
+</div>
+{% endblock %}
