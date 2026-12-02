@@ -1,0 +1,220 @@
+/* ==========================================================================
+   Vaultic Design System — Tokens (Tier 0 Foundation)
+   Dark-first, pure-black canvas, hairline borders, IBM Plex Sans + Mono.
+   Supports per-org theme overrides ([data-theme="light"]) and brand accents.
+   ========================================================================== */
+
+:root {
+  /* Surfaces — Dark (default) */
+  --bg: #000000;
+  --raised: #060606;
+  --surface: #0b0b0b;
+  --surface-2: #121212;
+  --hover: #181818;
+  --active: #202020;
+
+  /* Borders */
+  --border: #1f1f1f;
+  --border-2: #2c2c2c;
+  --border-strong: #3a3a3a;
+
+  /* Typography colors — WCAG 2.1 AA verified on #000 and #0b0b0b */
+  --text: #ededed;        /* 18.0:1 on #000, 16.5:1 on #0b0b0b */
+  --text-2: #b9b9b9;      /* 10.6:1 on #000,  9.7:1 on #0b0b0b */
+  --muted: #8b8b8b;       /*  6.2:1 on #000,  5.6:1 on #0b0b0b */
+  --subtle: #666666;      /* Decorative / non-essential counts only */
+
+  /* Brand Accent — Vaultic Emerald (default) */
+  --accent: #10b981;
+  --accent-2: #34d399;    /* Text links & bright highlights (10.7:1 on #000) */
+  --accent-ink: #031912;  /* High-contrast text on solid --accent (9.3:1) */
+  --accent-bg: rgba(16, 185, 129, 0.12);
+  --accent-line: rgba(16, 185, 129, 0.40);
+
+  /* Semantic status palette */
+  --green: #34d399;
+  --green-bg: rgba(52, 211, 153, 0.12);
+  --green-line: rgba(52, 211, 153, 0.34);
+
+  --blue: #58a6ff;
+  --blue-bg: rgba(88, 166, 255, 0.12);
+  --blue-line: rgba(88, 166, 255, 0.36);
+
+  --amber: #e3b341;
+  --amber-bg: rgba(227, 179, 65, 0.12);
+  --amber-line: rgba(227, 179, 65, 0.36);
+
+  --red: #f85149;
+  --red-ink: #1a0402;
+  --red-bg: rgba(248, 81, 73, 0.12);
+  --red-line: rgba(248, 81, 73, 0.38);
+
+  /* AI Agent Identity / RFC 8693 `act` Delegation Accent */
+  --agent: #c084fc;
+  --agent-bg: rgba(192, 132, 252, 0.12);
+  --agent-line: rgba(192, 132, 252, 0.38);
+
+  /* Typography */
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Spacing scale (px) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-7: 28px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+
+  /* Radii */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 10px;
+  --r-xl: 12px;
+  --r-pill: 999px;
+
+  /* Control heights (hosted auth defaults to >=44px touch targets per WCAG 2.5.5 / HP-03) */
+  --h-control-sm: 30px;
+  --h-control: 36px;
+  --h-auth-control: 44px;
+  --h-top: 52px;
+  --w-side: 244px;
+
+  /* Elevation — flat cards by default; shadows only on floating overlays */
+  --shadow-menu: 0 16px 40px rgba(0, 0, 0, 0.65);
+  --shadow-dialog: 0 24px 60px rgba(0, 0, 0, 0.72);
+  --shadow-auth-card: 0 0 0 1px var(--border), 0 24px 64px rgba(0, 0, 0, 0.55);
+
+  /* Motion — Emil Kowalski design-engineering curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --dur-press: 120ms;
+  --dur-fast: 160ms;
+  --dur-base: 220ms;
+
+  /* Decorative grid backdrop */
+  --grid-line: rgba(255, 255, 255, 0.035);
+  --ambient-glow: rgba(16, 185, 129, 0.08);
+
+  color-scheme: dark;
+}
+
+/* ---------- Per-Org Brand Accent Overrides (Org Branding Tier 1 ready) ---------- */
+:root[data-accent="emerald"] {
+  --accent: #10b981;
+  --accent-2: #34d399;
+  --accent-ink: #031912;
+  --accent-bg: rgba(16, 185, 129, 0.12);
+  --accent-line: rgba(16, 185, 129, 0.40);
+  --ambient-glow: rgba(16, 185, 129, 0.08);
+}
+
+:root[data-accent="cyan"] {
+  --accent: #06b6d4;
+  --accent-2: #22d3ee;
+  --accent-ink: #02181d;
+  --accent-bg: rgba(6, 182, 212, 0.13);
+  --accent-line: rgba(6, 182, 212, 0.42);
+  --ambient-glow: rgba(6, 182, 212, 0.08);
+}
+
+:root[data-accent="blue"] {
+  --accent: #3b82f6;
+  --accent-2: #60a5fa;
+  --accent-ink: #ffffff;
+  --accent-bg: rgba(59, 130, 246, 0.14);
+  --accent-line: rgba(59, 130, 246, 0.44);
+  --ambient-glow: rgba(59, 130, 246, 0.09);
+}
+
+:root[data-accent="amber"] {
+  --accent: #f59e0b;
+  --accent-2: #fbbf24;
+  --accent-ink: #1a1002;
+  --accent-bg: rgba(245, 158, 11, 0.13);
+  --accent-line: rgba(245, 158, 11, 0.42);
+  --ambient-glow: rgba(245, 158, 11, 0.08);
+}
+
+/* ---------- Light Theme Override (Org Branding `theme=light`) ---------- */
+:root[data-theme="light"] {
+  --bg: #f6f7f9;
+  --raised: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f0f2f5;
+  --hover: #eaeef2;
+  --active: #e2e7ed;
+
+  --border: #dfe3e8;
+  --border-2: #cbd2d9;
+  --border-strong: #9aa5b1;
+
+  --text: #0f1419;        /* 18.3:1 on #fff */
+  --text-2: #3b444f;      /*  9.8:1 on #fff */
+  --muted: #57606a;       /*  6.2:1 on #fff — exceeds WCAG AA 4.5:1 */
+  --subtle: #768390;
+
+  --accent-2: #047857;    /* Darkened emerald for 5.4:1 contrast on #fff */
+  --green: #059669;
+  --green-bg: rgba(5, 150, 105, 0.10);
+  --green-line: rgba(5, 150, 105, 0.32);
+
+  --blue: #1d4ed8;
+  --blue-bg: rgba(29, 78, 216, 0.09);
+  --blue-line: rgba(29, 78, 216, 0.28);
+
+  --amber: #b45309;
+  --amber-bg: rgba(180, 83, 9, 0.10);
+  --amber-line: rgba(180, 83, 9, 0.30);
+
+  --red: #cf222e;
+  --red-ink: #ffffff;
+  --red-bg: rgba(207, 34, 46, 0.09);
+  --red-line: rgba(207, 34, 46, 0.30);
+
+  --agent: #7e22ce;
+  --agent-bg: rgba(126, 34, 206, 0.09);
+  --agent-line: rgba(126, 34, 206, 0.30);
+
+  --shadow-menu: 0 12px 32px rgba(15, 20, 25, 0.12);
+  --shadow-dialog: 0 24px 60px rgba(15, 20, 25, 0.18);
+  --shadow-auth-card: 0 1px 2px rgba(15, 20, 25, 0.06), 0 16px 40px rgba(15, 20, 25, 0.08);
+
+  --grid-line: rgba(15, 20, 25, 0.04);
+  --ambient-glow: rgba(16, 185, 129, 0.06);
+
+  color-scheme: light;
+}
+
+:root[data-theme="light"][data-accent="cyan"] {
+  --accent: #0891b2;
+  --accent-2: #0e7490;
+  --accent-ink: #ffffff;
+}
+
+:root[data-theme="light"][data-accent="blue"] {
+  --accent: #2563eb;
+  --accent-2: #1d4ed8;
+  --accent-ink: #ffffff;
+}
+
+:root[data-theme="light"][data-accent="amber"] {
+  --accent: #d97706;
+  --accent-2: #b45309;
+  --accent-ink: #ffffff;
+}
+
+/* ---------- Reduced Motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
